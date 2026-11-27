@@ -1,0 +1,9 @@
+fastapi==0.165.0
+pydantic==2.14.4
+python-dotenv
+pymysql==1.2.4
+psycopg[binary]
+sqlalchemy==2.1.9
+uvicorn==0.54.0
+PyJWT[crypto]>=2.10,<3
+python-multipart>=0.0.20,<1
