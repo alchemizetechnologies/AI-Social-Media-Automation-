@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import UUID
 
 import jwt
 from jwt.exceptions import PyJWTError
@@ -21,15 +22,24 @@ META_LOGIN_BASE_URL = "https://www.facebook.com"
 OAUTH_TIMEOUT_SECONDS = 10
 OAUTH_STATE_TTL_SECONDS = 600
 BACKEND_SESSION_TTL_SECONDS = 3600
+FACEBOOK_PAGE_ACCOUNTS_PAGE_SIZE = 100
+FACEBOOK_PAGE_ACCOUNTS_MAX_PAGES = 100
 OAUTH_STATE_COOKIE = "__Host-facebook_oauth_state"
 OAUTH_STATE_COOKIE_PATH = "/"
+FACEBOOK_PAGE_CONNECTION_STATE_COOKIE = "__Host-facebook_page_connection_state"
+FACEBOOK_PAGE_CONNECTION_SCOPE = (
+    "pages_show_list,pages_read_engagement,pages_manage_posts"
+)
+FACEBOOK_PAGE_DIAGNOSTICS_ENABLED_ENV = (
+    "FACEBOOK_PAGE_CONNECTION_DIAGNOSTICS_ENABLED"
+)
 BACKEND_SESSION_COOKIE = "__Host-backend_session"
 BACKEND_CSRF_COOKIE = "__Host-backend_csrf"
 BACKEND_SESSION_ISSUER = "socialmedia-backend"
 BACKEND_SESSION_AUDIENCE = "socialmedia-api"
 SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 SENSITIVE_OAUTH_QUERY_PARAMS = frozenset(
-    {"access_token", "client_secret", "code", "fb_exchange_token"}
+    {"access_token", "client_secret", "code", "fb_exchange_token", "state"}
 )
 logger = logging.getLogger(__name__)
 
@@ -56,30 +66,57 @@ class FacebookOAuthSettings:
     app_secret: str
     redirect_uri: str
     graph_api_version: str
+    login_config_id: str | None = None
 
 
 @dataclass(frozen=True)
 class FacebookProfile:
     user_id: str
     user_name: str
+    authority: str
+    subject: str
+
+
+@dataclass(frozen=True)
+class FacebookPageAccess:
+    page_id: str
+    page_name: str
+    page_access_token: str
+    tasks: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FacebookPageConnectionDiagnostics:
+    pages_show_list: str
+    pages_read_engagement: str
+    pages_manage_posts: str
+    total_raw_pages: int
+    pages_with_valid_tasks: int
+    pages_with_publish_tasks: int
+    pages_excluded_by_eligibility: int
 
 
 @dataclass(frozen=True)
 class BackendSession:
     user_id: str
     user_name: str
+    internal_user_id: str
     csrf_token: str
     session_id: str
 
 
-def get_facebook_oauth_settings() -> FacebookOAuthSettings:
+def _facebook_oauth_settings(
+    redirect_uri_env: str,
+    login_config_env: str = "FACEBOOK_LOGIN_CONFIG_ID",
+) -> FacebookOAuthSettings:
     app_id = os.getenv("FACEBOOK_APP_ID", "").strip()
     app_secret = os.getenv("FACEBOOK_APP_SECRET", "").strip()
-    redirect_uri = os.getenv("FACEBOOK_OAUTH_REDIRECT_URI", "").strip()
+    redirect_uri = os.getenv(redirect_uri_env, "").strip()
     graph_api_version = os.getenv("FACEBOOK_GRAPH_API_VERSION", "").strip()
+    login_config_id = os.getenv(login_config_env, "").strip() or None
     get_backend_session_signing_key()
     if not all((app_id, app_secret, redirect_uri, graph_api_version)):
-        raise FacebookOAuthError("Facebook Login is not configured.", 503)
+        raise FacebookOAuthError("Facebook OAuth is not configured.", 503)
     if graph_api_version not in SUPPORTED_GRAPH_API_VERSIONS:
         raise FacebookOAuthError(
             "Facebook Login Graph API version is missing or unsupported.", 503
@@ -108,6 +145,275 @@ def get_facebook_oauth_settings() -> FacebookOAuthSettings:
         app_secret=app_secret,
         redirect_uri=redirect_uri,
         graph_api_version=graph_api_version,
+        login_config_id=login_config_id,
+    )
+
+
+def get_facebook_oauth_settings() -> FacebookOAuthSettings:
+    return _facebook_oauth_settings("FACEBOOK_OAUTH_REDIRECT_URI")
+
+
+def get_facebook_page_connection_settings() -> FacebookOAuthSettings:
+    return _facebook_oauth_settings(
+        "FACEBOOK_PAGE_CONNECTION_REDIRECT_URI",
+        "FACEBOOK_PAGE_CONNECTION_LOGIN_CONFIG_ID",
+    )
+
+
+def facebook_page_connection_diagnostics_enabled() -> bool:
+    return (
+        os.getenv(FACEBOOK_PAGE_DIAGNOSTICS_ENABLED_ENV, "")
+        .strip()
+        .casefold()
+        == "true"
+    )
+
+
+def begin_facebook_page_connection(
+    state: str,
+    settings: FacebookOAuthSettings | None = None,
+) -> str:
+    if not isinstance(state, str) or not state or len(state) > 256:
+        raise FacebookOAuthError("Facebook connection state is invalid.", 400)
+    settings = settings or get_facebook_page_connection_settings()
+    parameters = {
+        "client_id": settings.app_id,
+        "redirect_uri": settings.redirect_uri,
+        "state": state,
+        "response_type": "code",
+    }
+    if settings.login_config_id:
+        parameters.update(
+            {
+                "config_id": settings.login_config_id,
+                "override_default_response_type": "true",
+            }
+        )
+    else:
+        parameters["scope"] = FACEBOOK_PAGE_CONNECTION_SCOPE
+    return "{}/{}/dialog/oauth?{}".format(
+        META_LOGIN_BASE_URL,
+        settings.graph_api_version,
+        urlencode(parameters),
+    )
+
+
+def exchange_facebook_page_connection_code(code: str) -> str:
+    if not isinstance(code, str) or not code.strip() or len(code) > 4096:
+        raise FacebookOAuthError(
+            "Facebook did not return a valid authorization code.",
+            400,
+        )
+    return _exchange_authorization_code(
+        code,
+        get_facebook_page_connection_settings(),
+    )
+
+
+def _get_facebook_connection_graph_data(
+    user_access_token: str,
+    settings: FacebookOAuthSettings,
+    endpoint: str,
+    fields: str,
+) -> list[dict]:
+    cursor = None
+    seen_cursors = set()
+    records: list[dict] = []
+
+    for _ in range(FACEBOOK_PAGE_ACCOUNTS_MAX_PAGES):
+        parameters = {
+            "fields": fields,
+            "limit": str(FACEBOOK_PAGE_ACCOUNTS_PAGE_SIZE),
+        }
+        if cursor is not None:
+            parameters["after"] = cursor
+        url = "{}/{}/{}?{}".format(
+            META_GRAPH_BASE_URL,
+            settings.graph_api_version,
+            endpoint,
+            urlencode(parameters),
+        )
+        request = Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "Authorization": "Bearer " + user_access_token,
+            },
+            method="GET",
+        )
+        try:
+            with _open_meta_request(request, timeout=OAUTH_TIMEOUT_SECONDS) as response:
+                payload = _read_json_response(response)
+        except HTTPError as exc:
+            exc.close()
+            raise FacebookOAuthError(
+                "Facebook Page permissions could not be verified.",
+                403,
+            ) from None
+        except (URLError, TimeoutError, OSError):
+            raise FacebookOAuthError(
+                "Facebook Page service is temporarily unavailable.",
+                503,
+            ) from None
+
+        if "error" in payload:
+            raise FacebookOAuthError(
+                "Facebook Page permissions could not be verified.",
+                403,
+            )
+        page_data = payload.get("data")
+        if not isinstance(page_data, list) or not all(
+            isinstance(record, dict) for record in page_data
+        ):
+            raise FacebookOAuthError("Facebook returned an invalid Page list.")
+        records.extend(page_data)
+
+        paging = payload.get("paging", {})
+        if not isinstance(paging, dict):
+            raise FacebookOAuthError(
+                "Facebook returned invalid Page pagination data."
+            )
+        cursors = paging.get("cursors", {})
+        if not isinstance(cursors, dict):
+            raise FacebookOAuthError(
+                "Facebook returned invalid Page pagination data."
+            )
+        next_cursor = cursors.get("after")
+        next_page = paging.get("next")
+        if next_page is not None and (
+            not isinstance(next_page, str) or not next_page
+        ):
+            raise FacebookOAuthError(
+                "Facebook returned invalid Page pagination data."
+            )
+        if next_page is None:
+            return records
+        if (
+            not isinstance(next_cursor, str)
+            or not next_cursor
+            or len(next_cursor) > 4096
+            or next_cursor in seen_cursors
+        ):
+            raise FacebookOAuthError(
+                "Facebook returned invalid Page pagination data."
+            )
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    raise FacebookOAuthError(
+        "Facebook Page list exceeded the safe pagination limit."
+    )
+
+
+def _page_tasks(page: dict) -> tuple[str, ...] | None:
+    tasks = page.get("tasks")
+    if not isinstance(tasks, list) or not all(
+        isinstance(task, str) for task in tasks
+    ):
+        return None
+    return tuple(sorted({task.strip().upper() for task in tasks if task.strip()}))
+
+
+def get_facebook_pages_for_connection(
+    user_access_token: str,
+) -> list[FacebookPageAccess]:
+    if not isinstance(user_access_token, str) or not user_access_token.strip():
+        raise FacebookOAuthError("Facebook Page access is unavailable.", 401)
+    settings = get_facebook_page_connection_settings()
+    pages = _get_facebook_connection_graph_data(
+        user_access_token,
+        settings,
+        "me/accounts",
+        "id,name,access_token,tasks",
+    )
+    pages_by_id: dict[str, FacebookPageAccess] = {}
+
+    for page in pages:
+        page_id = page.get("id")
+        if (
+            not isinstance(page_id, str)
+            or not page_id.strip()
+            or len(page_id.strip()) > 255
+            or any(ord(character) < 32 for character in page_id)
+        ):
+            raise FacebookOAuthError("Facebook returned an invalid Page list.")
+        normalized_tasks = _page_tasks(page)
+        if normalized_tasks is None:
+            continue
+        if not {"CREATE_CONTENT", "MANAGE"}.intersection(normalized_tasks):
+            continue
+
+        page_name = page.get("name")
+        page_access_token = page.get("access_token")
+        if (
+            not isinstance(page_name, str)
+            or not page_name.strip()
+            or len(page_name.strip()) > 255
+            or not isinstance(page_access_token, str)
+            or not page_access_token.strip()
+        ):
+            raise FacebookOAuthError(
+                "Facebook Page publishing permissions are unavailable.",
+                403,
+            )
+        pages_by_id[page_id.strip()] = FacebookPageAccess(
+            page_id=page_id.strip(),
+            page_name=page_name.strip(),
+            page_access_token=page_access_token.strip(),
+            tasks=normalized_tasks,
+        )
+
+    return list(pages_by_id.values())
+
+
+def get_facebook_page_connection_diagnostics(
+    user_access_token: str,
+) -> FacebookPageConnectionDiagnostics:
+    if not isinstance(user_access_token, str) or not user_access_token.strip():
+        raise FacebookOAuthError("Facebook Page access is unavailable.", 401)
+    settings = get_facebook_page_connection_settings()
+    permissions = _get_facebook_connection_graph_data(
+        user_access_token,
+        settings,
+        "me/permissions",
+        "permission,status",
+    )
+    permission_statuses = {
+        "pages_show_list": "not_returned",
+        "pages_read_engagement": "not_returned",
+        "pages_manage_posts": "not_returned",
+    }
+    for permission in permissions:
+        name = permission.get("permission")
+        status = permission.get("status")
+        if not isinstance(name, str) or not isinstance(status, str):
+            continue
+        normalized_name = name.casefold()
+        if normalized_name in permission_statuses:
+            normalized_status = status.casefold()
+            if normalized_status in {"granted", "declined"}:
+                permission_statuses[normalized_name] = normalized_status
+
+    pages = _get_facebook_connection_graph_data(
+        user_access_token,
+        settings,
+        "me/accounts",
+        "id,name,access_token,tasks",
+    )
+    valid_tasks = [tasks for page in pages if (tasks := _page_tasks(page)) is not None]
+    pages_with_publish_tasks = sum(
+        bool({"CREATE_CONTENT", "MANAGE"}.intersection(tasks))
+        for tasks in valid_tasks
+    )
+    total_raw_pages = len(pages)
+    return FacebookPageConnectionDiagnostics(
+        pages_show_list=permission_statuses["pages_show_list"],
+        pages_read_engagement=permission_statuses["pages_read_engagement"],
+        pages_manage_posts=permission_statuses["pages_manage_posts"],
+        total_raw_pages=total_raw_pages,
+        pages_with_valid_tasks=len(valid_tasks),
+        pages_with_publish_tasks=pages_with_publish_tasks,
+        pages_excluded_by_eligibility=total_raw_pages - pages_with_publish_tasks,
     )
 
 
@@ -152,15 +458,22 @@ def get_backend_session_signing_key() -> str:
 def begin_facebook_login() -> tuple[str, str]:
     settings = get_facebook_oauth_settings()
     state = "{}.{}".format(int(time.time()), secrets.token_urlsafe(32))
-    query = urlencode(
-        {
-            "client_id": settings.app_id,
-            "redirect_uri": settings.redirect_uri,
-            "state": state,
-            "response_type": "code",
-            "scope": "public_profile",
-        }
-    )
+    parameters = {
+        "client_id": settings.app_id,
+        "redirect_uri": settings.redirect_uri,
+        "state": state,
+        "response_type": "code",
+    }
+    if settings.login_config_id:
+        parameters.update(
+            {
+                "config_id": settings.login_config_id,
+                "override_default_response_type": "true",
+            }
+        )
+    else:
+        parameters["scope"] = "public_profile,pages_show_list"
+    query = urlencode(parameters)
     url = "{}/{}/dialog/oauth?{}".format(
         META_LOGIN_BASE_URL,
         settings.graph_api_version,
@@ -293,14 +606,134 @@ def _get_facebook_profile(
             facebook_user_id.strip(),
         ),
         user_name=user_name.strip(),
+        authority=settings.app_id,
+        subject=facebook_user_id.strip(),
     )
 
 
-def complete_facebook_login(
+def _get_facebook_page_access_token(
+    user_access_token: str,
+    settings: FacebookOAuthSettings,
+    configured_page_id: str,
+) -> str:
+    cursor = None
+    seen_cursors = set()
+    for _ in range(FACEBOOK_PAGE_ACCOUNTS_MAX_PAGES):
+        parameters = {
+            "fields": "id,access_token",
+            "limit": str(FACEBOOK_PAGE_ACCOUNTS_PAGE_SIZE),
+        }
+        if cursor is not None:
+            parameters["after"] = cursor
+        url = "{}/{}/me/accounts?{}".format(
+            META_GRAPH_BASE_URL,
+            settings.graph_api_version,
+            urlencode(parameters),
+        )
+        request = Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "Authorization": "Bearer " + user_access_token,
+            },
+            method="GET",
+        )
+        try:
+            with _open_meta_request(request, timeout=OAUTH_TIMEOUT_SECONDS) as response:
+                payload = _read_json_response(response)
+        except HTTPError as exc:
+            exc.close()
+            raise FacebookOAuthError(
+                "Facebook Page access is unavailable. Grant the required Page "
+                "permissions and ensure this account can access the configured Page.",
+                403,
+            ) from None
+        except (URLError, TimeoutError, OSError):
+            raise FacebookOAuthError(
+                "Facebook Page service is temporarily unavailable.", 503
+            ) from None
+
+        pages = payload.get("data")
+        if not isinstance(pages, list):
+            raise FacebookOAuthError(
+                "Facebook returned an invalid Page list."
+            ) from None
+        for page in pages:
+            if not isinstance(page, dict):
+                raise FacebookOAuthError(
+                    "Facebook returned an invalid Page list."
+                ) from None
+            page_id = page.get("id")
+            if not isinstance(page_id, str) or not page_id.strip():
+                raise FacebookOAuthError(
+                    "Facebook returned an invalid Page list."
+                ) from None
+            if page_id.strip() == configured_page_id:
+                page_access_token = page.get("access_token")
+                if (
+                    not isinstance(page_access_token, str)
+                    or not page_access_token.strip()
+                ):
+                    raise FacebookOAuthError(
+                        "Facebook Page access is unavailable. Grant the required "
+                        "Page permissions and ensure this account can access the "
+                        "configured Page.",
+                        403,
+                    )
+                return page_access_token.strip()
+
+        paging = payload.get("paging", {})
+        if not isinstance(paging, dict):
+            raise FacebookOAuthError(
+                "Facebook returned invalid Page pagination data."
+            ) from None
+        cursors = paging.get("cursors", {})
+        if not isinstance(cursors, dict):
+            raise FacebookOAuthError(
+                "Facebook returned invalid Page pagination data."
+            ) from None
+        next_cursor = cursors.get("after")
+        next_page = paging.get("next")
+        if next_page is not None and (
+            not isinstance(next_page, str) or not next_page
+        ):
+            raise FacebookOAuthError(
+                "Facebook returned invalid Page pagination data."
+            ) from None
+        has_next = next_page is not None
+        if not has_next:
+            raise FacebookOAuthError(
+                "No access to the Facebook Page configured for this application. "
+                "Grant the required Page permissions and ensure the Page is "
+                "assigned to this account.",
+                403,
+            )
+        if next_cursor is None:
+            raise FacebookOAuthError(
+                "Facebook returned invalid Page pagination data."
+            ) from None
+        if (
+            not isinstance(next_cursor, str)
+            or not next_cursor
+            or len(next_cursor) > 4096
+            or next_cursor in seen_cursors
+        ):
+            raise FacebookOAuthError(
+                "Facebook returned invalid Page pagination data."
+            ) from None
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    raise FacebookOAuthError(
+        "Facebook Page list exceeded the safe pagination limit."
+    ) from None
+
+
+def _complete_facebook_login(
     code: str | None,
     state: str | None,
     cookie_state: str | None,
-) -> FacebookProfile:
+) -> tuple[FacebookProfile, str, FacebookOAuthSettings]:
     if (
         not isinstance(state, str)
         or not isinstance(cookie_state, str)
@@ -326,11 +759,41 @@ def complete_facebook_login(
         )
     settings = get_facebook_oauth_settings()
     access_token = _exchange_authorization_code(code, settings)
-    return _get_facebook_profile(access_token, settings)
+    profile = _get_facebook_profile(access_token, settings)
+    return profile, access_token, settings
+
+
+def complete_facebook_login(
+    code: str | None,
+    state: str | None,
+    cookie_state: str | None,
+) -> FacebookProfile:
+    profile, _, _ = _complete_facebook_login(code, state, cookie_state)
+    return profile
+
+
+def complete_facebook_login_with_page(
+    code: str | None,
+    state: str | None,
+    cookie_state: str | None,
+    configured_page_id: str,
+) -> tuple[FacebookProfile, str]:
+    profile, user_access_token, settings = _complete_facebook_login(
+        code,
+        state,
+        cookie_state,
+    )
+    page_access_token = _get_facebook_page_access_token(
+        user_access_token,
+        settings,
+        configured_page_id,
+    )
+    return profile, page_access_token
 
 
 def create_backend_session(
     profile: FacebookProfile,
+    internal_user_id: str,
 ) -> tuple[str, str, str, int]:
     signing_key = get_backend_session_signing_key()
     csrf_token = secrets.token_urlsafe(32)
@@ -342,6 +805,7 @@ def create_backend_session(
         "aud": BACKEND_SESSION_AUDIENCE,
         "sub": profile.user_id,
         "name": profile.user_name,
+        "internal_user_id": internal_user_id,
         "csrf": csrf_token,
         "jti": session_id,
         "iat": now,
@@ -383,6 +847,13 @@ def decode_backend_session(token: str) -> BackendSession:
     user_name = claims.get("name")
     csrf_token = claims.get("csrf")
     session_id = claims.get("jti")
+    internal_user_id = claims.get("internal_user_id")
+    try:
+        if not isinstance(internal_user_id, str):
+            raise ValueError
+        canonical_internal_user_id = str(UUID(internal_user_id))
+    except ValueError:
+        raise InvalidBackendSession from None
     if (
         not isinstance(user_id, str)
         or not user_id.startswith("facebook:")
@@ -400,6 +871,7 @@ def decode_backend_session(token: str) -> BackendSession:
     return BackendSession(
         user_id=user_id,
         user_name=user_name.strip(),
+        internal_user_id=canonical_internal_user_id,
         csrf_token=csrf_token,
         session_id=session_id,
     )

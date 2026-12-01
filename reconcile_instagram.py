@@ -30,6 +30,11 @@ def main() -> int:
     )
     parser.add_argument("--post-id", type=int, required=True)
     parser.add_argument(
+        "--owner-user-id",
+        required=True,
+        help="Internal owner ID previously verified for this post.",
+    )
+    parser.add_argument(
         "--media-id",
         help="Media ID you manually verified on the connected Instagram account.",
     )
@@ -70,6 +75,7 @@ def main() -> int:
             result = reconcile_post(
                 db,
                 args.post_id,
+                args.owner_user_id,
                 access_token,
                 instagram_user_id,
                 graph_api_version,

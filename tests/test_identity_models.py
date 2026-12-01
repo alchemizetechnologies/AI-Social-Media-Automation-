@@ -165,7 +165,11 @@ class InternalIdentityModelTests(unittest.TestCase):
                 self.assertIsInstance(column.type, String)
                 self.assertEqual(column.type.length, 36)
                 self.assertTrue(column.nullable)
-                foreign_key = next(iter(column.foreign_keys))
+                foreign_key = next(
+                    key
+                    for key in column.foreign_keys
+                    if key.target_fullname == "users.id"
+                )
                 self.assertEqual(foreign_key.target_fullname, "users.id")
                 self.assertEqual(foreign_key.ondelete, "RESTRICT")
                 self.assertIn(sql_definition, migration)

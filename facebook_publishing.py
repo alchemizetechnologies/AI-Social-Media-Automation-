@@ -59,24 +59,20 @@ def _dotenv_values() -> dict[str, str | None]:
     return dotenv_values(ENV_FILE, interpolate=False)
 
 
-def get_facebook_credentials() -> tuple[str, str]:
-    values = _dotenv_values()
-    page_id = values.get("FACEBOOK_PAGE_ID")
-    access_token = values.get("FACEBOOK_PAGE_ACCESS_TOKEN")
-    if not page_id or not page_id.strip():
-        raise FacebookConfigurationError("FACEBOOK_PAGE_ID is missing or empty in .env.")
-    if not access_token or not access_token.strip():
-        raise FacebookConfigurationError(
-            "FACEBOOK_PAGE_ACCESS_TOKEN is missing or empty in .env."
-        )
-    return page_id.strip(), access_token.strip()
-
-
 def get_facebook_publish_api_key() -> str:
     api_key = _dotenv_values().get("FACEBOOK_PUBLISH_API_KEY")
     if not api_key or not api_key.strip():
         raise FacebookConfigurationError(
             "Facebook publishing authorization is not configured."
+        )
+    return api_key.strip()
+
+
+def get_facebook_reconciliation_api_key() -> str:
+    api_key = _dotenv_values().get("FACEBOOK_RECONCILIATION_API_KEY")
+    if not api_key or not api_key.strip():
+        raise FacebookConfigurationError(
+            "Facebook retry reconciliation authorization is not configured."
         )
     return api_key.strip()
 

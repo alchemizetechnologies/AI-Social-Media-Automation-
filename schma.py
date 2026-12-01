@@ -1,6 +1,24 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
+
+
+def _validate_facebook_page_id(value: str | None) -> str | None:
+    if value is not None and (
+        not value.strip()
+        or value != value.strip()
+        or len(value) > 255
+        or any(ord(character) < 32 for character in value)
+    ):
+        raise ValueError("Provide a valid Facebook Page ID.")
+    return value
 
 
 class PostCreate(BaseModel):
@@ -11,6 +29,12 @@ class PostCreate(BaseModel):
     media_type: Literal["image", "video", "reel"]
     media_url: str | None = None
     image_url: str | None = None
+    facebook_page_id: StrictStr | None = Field(default=None, max_length=255)
+
+    @field_validator("facebook_page_id")
+    @classmethod
+    def validate_facebook_page_id(cls, value: str | None) -> str | None:
+        return _validate_facebook_page_id(value)
 
     @model_validator(mode="after")
     def validate_media_fields(self):
@@ -24,4 +48,20 @@ class PostCreate(BaseModel):
             raise ValueError("media_url and image_url must refer to the same URL.")
         if self.platform == "facebook" and self.media_type == "reel":
             raise ValueError("Reel publishing is supported only for Instagram posts.")
+        if self.platform == "facebook" and self.facebook_page_id is None:
+            raise ValueError("Facebook posts require a facebook_page_id.")
         return self
+
+
+class FacebookPageTargetUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    facebook_page_id: StrictStr = Field(min_length=1, max_length=255)
+
+    @field_validator("facebook_page_id")
+    @classmethod
+    def validate_facebook_page_id(cls, value: str) -> str:
+        validated = _validate_facebook_page_id(value)
+        if validated is None:
+            raise ValueError("Provide a valid Facebook Page ID.")
+        return validated

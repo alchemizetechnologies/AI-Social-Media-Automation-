@@ -28,6 +28,7 @@ from facebook_oauth import (
     decode_backend_session,
 )
 from database import SessionLocal
+from identity_resolution import IdentityResolutionError, resolve_internal_user_id
 from models import BackendSessionRecord
 
 
@@ -50,6 +51,7 @@ bearer_scheme = HTTPBearer(auto_error=False)
 class AuthenticatedUser:
     user_id: str
     user_name: str
+    internal_user_id: str
     session_id: str | None = None
 
 
@@ -117,7 +119,11 @@ def _jwks_client(issuer: str) -> jwt.PyJWKClient:
     return jwt.PyJWKClient(jwks_uri, timeout=DISCOVERY_TIMEOUT_SECONDS)
 
 
-def _is_backend_session_active(session_id: str, user_id: str) -> bool:
+def _is_backend_session_active(
+    session_id: str,
+    user_id: str,
+    internal_user_id: str,
+) -> bool:
     try:
         with SessionLocal() as db:
             record = db.get(
@@ -128,6 +134,7 @@ def _is_backend_session_active(session_id: str, user_id: str) -> bool:
                 record is None
                 or record.revoked_at is not None
                 or record.user_id != user_id
+                or record.internal_user_id != internal_user_id
             ):
                 return False
             expires_at = record.expires_at
@@ -171,7 +178,11 @@ def get_current_user(
                 headers={"WWW-Authenticate": "Bearer"},
             ) from None
 
-        if not _is_backend_session_active(session.session_id, session.user_id):
+        if not _is_backend_session_active(
+            session.session_id,
+            session.user_id,
+            session.internal_user_id,
+        ):
             raise HTTPException(
                 status_code=401,
                 detail="The backend session is revoked, invalid, or expired.",
@@ -194,23 +205,15 @@ def get_current_user(
         return AuthenticatedUser(
             user_id=session.user_id,
             user_name=session.user_name,
+            internal_user_id=session.internal_user_id,
             session_id=session.session_id,
         )
 
-    try:
-        _oidc_settings()
-    except OIDCConfigurationError:
-        raise HTTPException(
-            status_code=503,
-            detail="OIDC authentication is not configured.",
-        ) from None
-
-    if credentials is None or credentials.scheme.casefold() != "bearer":
-        raise HTTPException(
-            status_code=401,
-            detail="A valid bearer access token is required.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    raise HTTPException(
+        status_code=401,
+        detail="Authentication required.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def _authenticate_oidc(
@@ -268,4 +271,22 @@ def _authenticate_oidc(
             status_code=401,
             detail="The verified access token must contain a subject and name claim.",
         )
-    return AuthenticatedUser(user_id=user_id, user_name=user_name.strip())
+    try:
+        with SessionLocal() as db:
+            internal_user_id = resolve_internal_user_id(
+                db,
+                provider="oidc",
+                authority=issuer,
+                subject=user_id,
+            )
+    except IdentityResolutionError:
+        raise HTTPException(
+            status_code=503,
+            detail="The verified identity could not be resolved.",
+        ) from None
+
+    return AuthenticatedUser(
+        user_id=user_id,
+        user_name=user_name.strip(),
+        internal_user_id=internal_user_id,
+    )

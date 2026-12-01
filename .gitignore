@@ -5,3 +5,4 @@ __pycache__/
 *.py[cod]
 *.db
 uploaded_media/
+.env.backup-*

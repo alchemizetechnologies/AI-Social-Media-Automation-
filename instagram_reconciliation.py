@@ -64,6 +64,7 @@ def _commit_reconciliation(db: Session) -> None:
 def reconcile_post(
     db: Session,
     post_id: int,
+    expected_owner_user_id: str,
     access_token: str,
     instagram_user_id: str,
     graph_api_version: str,
@@ -71,7 +72,11 @@ def reconcile_post(
     operator_confirmed: bool = False,
 ) -> dict[str, str | int]:
     post = db.get(Post, post_id)
-    if post is None:
+    if (
+        post is None
+        or not expected_owner_user_id
+        or post.owner_user_id != expected_owner_user_id
+    ):
         raise InstagramReconciliationError("Post not found.")
     if (post.platform or "").casefold() != "instagram":
         raise InstagramReconciliationError(
@@ -111,6 +116,7 @@ def reconcile_post(
             update(Post)
             .where(
                 Post.id == post_id,
+                Post.owner_user_id == expected_owner_user_id,
                 Post.instagram_media_id == media_id,
                 Post.status.in_(allowed_statuses),
             )
@@ -160,6 +166,7 @@ def reconcile_post(
             update(Post)
             .where(
                 Post.id == post_id,
+                Post.owner_user_id == expected_owner_user_id,
                 Post.status.in_({"publishing", "reconciliation_required"}),
                 Post.instagram_media_id.is_(None),
             )
