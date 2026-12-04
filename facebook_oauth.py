@@ -28,7 +28,8 @@ OAUTH_STATE_COOKIE = "__Host-facebook_oauth_state"
 OAUTH_STATE_COOKIE_PATH = "/"
 FACEBOOK_PAGE_CONNECTION_STATE_COOKIE = "__Host-facebook_page_connection_state"
 FACEBOOK_PAGE_CONNECTION_SCOPE = (
-    "pages_show_list,pages_read_engagement,pages_manage_posts"
+    "pages_show_list,pages_read_engagement,pages_manage_posts,"
+    "pages_read_user_content"
 )
 FACEBOOK_PAGE_DIAGNOSTICS_ENABLED_ENV = (
     "FACEBOOK_PAGE_CONNECTION_DIAGNOSTICS_ENABLED"
@@ -90,6 +91,7 @@ class FacebookPageConnectionDiagnostics:
     pages_show_list: str
     pages_read_engagement: str
     pages_manage_posts: str
+    pages_read_user_content: str
     total_raw_pages: int
     pages_with_valid_tasks: int
     pages_with_publish_tasks: int
@@ -382,6 +384,7 @@ def get_facebook_page_connection_diagnostics(
         "pages_show_list": "not_returned",
         "pages_read_engagement": "not_returned",
         "pages_manage_posts": "not_returned",
+        "pages_read_user_content": "not_returned",
     }
     for permission in permissions:
         name = permission.get("permission")
@@ -410,6 +413,7 @@ def get_facebook_page_connection_diagnostics(
         pages_show_list=permission_statuses["pages_show_list"],
         pages_read_engagement=permission_statuses["pages_read_engagement"],
         pages_manage_posts=permission_statuses["pages_manage_posts"],
+        pages_read_user_content=permission_statuses["pages_read_user_content"],
         total_raw_pages=total_raw_pages,
         pages_with_valid_tasks=len(valid_tasks),
         pages_with_publish_tasks=pages_with_publish_tasks,

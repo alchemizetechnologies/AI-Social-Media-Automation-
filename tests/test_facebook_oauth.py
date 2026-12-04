@@ -147,6 +147,31 @@ class FacebookOAuthTests(unittest.TestCase):
             [TEST_ENV["FACEBOOK_PAGE_CONNECTION_REDIRECT_URI"]],
         )
 
+    def test_page_connection_requests_feed_read_permission(self):
+        with patch.dict(
+            os.environ,
+            {
+                **TEST_ENV,
+                "FACEBOOK_LOGIN_CONFIG_ID": "",
+                "FACEBOOK_PAGE_CONNECTION_LOGIN_CONFIG_ID": "",
+            },
+            clear=False,
+        ):
+            settings = facebook_oauth.get_facebook_page_connection_settings()
+            authorization_url = facebook_oauth.begin_facebook_page_connection(
+                "one-time-state",
+                settings,
+            )
+
+        params = parse_qs(urlsplit(authorization_url).query)
+        self.assertEqual(
+            params["scope"],
+            [
+                "pages_show_list,pages_read_engagement,pages_manage_posts,"
+                "pages_read_user_content"
+            ],
+        )
+
     def test_login_rejects_non_https_callback_or_weak_session_key(self):
         with patch.dict(
             os.environ,
@@ -432,6 +457,10 @@ class FacebookOAuthTests(unittest.TestCase):
                             "status": "declined",
                         },
                         {"permission": "pages_manage_posts", "status": "granted"},
+                        {
+                            "permission": "pages_read_user_content",
+                            "status": "granted",
+                        },
                     ]
                 }
             ),
@@ -499,6 +528,7 @@ class FacebookOAuthTests(unittest.TestCase):
                 pages_show_list="granted",
                 pages_read_engagement="declined",
                 pages_manage_posts="granted",
+                pages_read_user_content="granted",
                 total_raw_pages=4,
                 pages_with_valid_tasks=3,
                 pages_with_publish_tasks=2,
@@ -531,6 +561,36 @@ class FacebookOAuthTests(unittest.TestCase):
             self.assertNotIn("private-user-access-token", request.full_url)
             self.assertNotIn("private-page-token", request.full_url)
         self.assertNotIn("untrusted", requests[2].full_url)
+
+    def test_page_connection_diagnostics_report_missing_feed_read_permission(self):
+        responses = [
+            FakeResponse(
+                {
+                    "data": [
+                        {"permission": "pages_show_list", "status": "granted"},
+                    ]
+                }
+            ),
+            FakeResponse({"data": []}),
+        ]
+
+        def fake_urlopen(_request, timeout):
+            self.assertEqual(timeout, facebook_oauth.OAUTH_TIMEOUT_SECONDS)
+            return responses.pop(0)
+
+        with (
+            patch.dict(os.environ, TEST_ENV, clear=False),
+            patch.object(
+                facebook_oauth,
+                "_open_meta_request",
+                side_effect=fake_urlopen,
+            ),
+        ):
+            diagnostics = facebook_oauth.get_facebook_page_connection_diagnostics(
+                "private-user-access-token"
+            )
+
+        self.assertEqual(diagnostics.pages_read_user_content, "not_returned")
 
     def test_page_connection_diagnostics_surfaces_meta_errors_without_raw_details(self):
         response = FakeResponse(

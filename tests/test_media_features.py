@@ -1,3 +1,4 @@
+import hashlib
 import os
 import tempfile
 import time
@@ -7,13 +8,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs
+from uuid import uuid4
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException, UploadFile
+from fastapi.testclient import TestClient
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import create_engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 from starlette.datastructures import Headers
 from starlette.requests import Request
 
@@ -31,7 +36,7 @@ from instagram_publishing import (
     validate_public_image_url,
     validate_public_video_url,
 )
-from models import FacebookPageCredential, Post
+from models import FacebookPageCredential, MediaAsset, Post, User
 from schma import PostCreate
 
 
@@ -175,7 +180,7 @@ class MediaUploadTests(unittest.TestCase):
             headers=Headers({"content-type": content_type}),
         )
 
-    def test_jpeg_and_mp4_uploads_use_random_public_urls(self):
+    def test_jpeg_png_and_mp4_uploads_use_random_public_urls(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.dict(
                 os.environ,
@@ -187,6 +192,14 @@ class MediaUploadTests(unittest.TestCase):
             ):
                 image = media_storage.save_uploaded_media(
                     self.upload(b"\xff\xd8\xffjpeg-data", "my-photo.jpg", "image/jpeg"),
+                    "image",
+                )
+                png = media_storage.save_uploaded_media(
+                    self.upload(
+                        b"\x89PNG\r\n\x1a\npng-data",
+                        "my-graphic.png",
+                        "image/png",
+                    ),
                     "image",
                 )
                 video = media_storage.save_uploaded_media(
@@ -209,14 +222,35 @@ class MediaUploadTests(unittest.TestCase):
             self.assertEqual(image["media_type"], "image")
             self.assertTrue(str(image["media_url"]).startswith("https://media.example/media/"))
             self.assertTrue(str(image["filename"]).endswith(".jpg"))
+            self.assertEqual(png["media_type"], "image")
+            self.assertEqual(png["mime_type"], "image/png")
+            self.assertTrue(str(png["filename"]).endswith(".png"))
             self.assertEqual(video["media_type"], "video")
             self.assertTrue(str(video["filename"]).endswith(".mp4"))
             self.assertTrue(str(video["media_url"]).endswith(".mp4"))
             self.assertEqual(len(list(Path(directory).glob("*.jpg"))), 1)
+            self.assertEqual(len(list(Path(directory).glob("*.png"))), 1)
             self.assertNotEqual(video["filename"], duplicate_video["filename"])
             self.assertEqual(len(list(Path(directory).glob("*.mp4"))), 2)
 
-    def test_upload_api_returns_success_filename_and_public_media_url(self):
+    def test_heic_heif_and_avif_brands_are_rejected_as_unsupported_images(self):
+        image_error = (
+            "Unsupported image format. Please upload a JPEG or PNG image."
+        )
+        for brand in (b"heic", b"heix", b"mif1", b"msf1", b"avif", b"avis"):
+            with self.subTest(brand=brand):
+                header = b"\x00\x00\x00\x18ftyp" + brand
+                with self.assertRaisesRegex(
+                    media_storage.MediaUploadError,
+                    image_error,
+                ):
+                    media_storage._media_type_from_signature(header)
+
+    def test_heic_renamed_to_jpg_or_mp4_is_still_rejected(self):
+        image_error = (
+            "Unsupported image format. Please upload a JPEG or PNG image."
+        )
+        heic_content = b"\x00\x00\x00\x18ftypheic"
         with tempfile.TemporaryDirectory() as directory:
             with patch.dict(
                 os.environ,
@@ -226,21 +260,76 @@ class MediaUploadTests(unittest.TestCase):
                 },
                 clear=False,
             ):
-                response = main.upload_media(
-                    self.upload(
-                        b"\x00\x00\x00\x18ftypisomvideo-data",
-                        "my-video.mp4",
-                        "video/mp4",
-                    ),
-                    media_type="video",
-                    current_user=USER,
-                )
+                for filename, content_type in (
+                    ("photo.jpg", "image/jpeg"),
+                    ("photo.mp4", "video/mp4"),
+                ):
+                    with self.subTest(filename=filename):
+                        with self.assertRaisesRegex(
+                            media_storage.MediaUploadError,
+                            image_error,
+                        ):
+                            media_storage.save_uploaded_media(
+                                self.upload(heic_content, filename, content_type),
+                                "image",
+                            )
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_invalid_and_unknown_ftyp_signatures_are_rejected(self):
+        invalid_headers = (
+            b"\x00\x00\x00\x18ftyp",
+            b"\x00\x00\x00\x18ftypzzzz",
+            b"\x00\x00\x00\x18freeisom",
+        )
+        for header in invalid_headers:
+            with self.subTest(header=header):
+                with self.assertRaisesRegex(
+                    media_storage.MediaUploadError,
+                    "Only JPEG, PNG, and MP4 media files are supported.",
+                ):
+                    media_storage._media_type_from_signature(header)
+
+    def test_upload_api_returns_success_filename_and_public_media_url(self):
+        with tempfile.TemporaryDirectory() as directory:
+            engine = create_engine("sqlite:///:memory:")
+            Base.metadata.create_all(engine)
+            session = sessionmaker(bind=engine)()
+            session.add(User(id=USER.internal_user_id))
+            session.commit()
+            try:
+                with patch.dict(
+                    os.environ,
+                    {
+                        "MEDIA_STORAGE_DIR": directory,
+                        "PUBLIC_MEDIA_BASE_URL": "https://media.example",
+                    },
+                    clear=False,
+                ):
+                    response = main.upload_media(
+                        self.upload(
+                            b"\x00\x00\x00\x18ftypisomvideo-data",
+                            "my-video.mp4",
+                            "video/mp4",
+                        ),
+                        media_type="video",
+                        db=session,
+                        current_user=USER,
+                    )
+            finally:
+                session.close()
+                engine.dispose()
 
         self.assertTrue(response["success"])
         self.assertEqual(response["media_type"], "video")
+        self.assertTrue(response["media_asset_id"])
+        self.assertEqual(
+            response["size_bytes"],
+            len(b"\x00\x00\x00\x18ftypisomvideo-data"),
+        )
         self.assertTrue(response["filename"].endswith(".mp4"))
-        self.assertTrue(
-            response["media_url"].startswith("https://media.example/media/")
+        self.assertEqual(
+            response["media_url"],
+            "/media/assets/{}/content".format(response["media_asset_id"]),
         )
 
     def test_upload_rejects_mime_mismatch_invalid_type_and_over_limit(self):
@@ -350,6 +439,318 @@ class MediaUploadTests(unittest.TestCase):
                     )
 
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+
+class MediaOwnershipApiTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(self.engine)
+        self.session = sessionmaker(bind=self.engine)()
+        self.other_user_id = "00000000-0000-4000-8000-000000000099"
+        self.session.add_all(
+            (User(id=USER.internal_user_id), User(id=self.other_user_id))
+        )
+        self.session.commit()
+        self.current_user = USER
+        self.previous_db_override = main.app.dependency_overrides.get(main.get_db)
+        self.previous_user_override = main.app.dependency_overrides.get(
+            main.get_current_user
+        )
+        main.app.dependency_overrides[main.get_db] = lambda: self.session
+        main.app.dependency_overrides[main.get_current_user] = (
+            lambda: self.current_user
+        )
+        self.client = TestClient(main.app, base_url="https://testserver")
+
+    def tearDown(self):
+        if self.previous_db_override is None:
+            main.app.dependency_overrides.pop(main.get_db, None)
+        else:
+            main.app.dependency_overrides[main.get_db] = self.previous_db_override
+        if self.previous_user_override is None:
+            main.app.dependency_overrides.pop(main.get_current_user, None)
+        else:
+            main.app.dependency_overrides[main.get_current_user] = (
+                self.previous_user_override
+            )
+        self.session.close()
+        self.engine.dispose()
+
+    def add_asset(self, owner_user_id=None, media_type="image"):
+        is_image = media_type == "image"
+        asset = MediaAsset(
+            id=str(uuid4()),
+            owner_user_id=owner_user_id or USER.internal_user_id,
+            storage_key="{}.{}".format(uuid4().hex, "jpg" if is_image else "mp4"),
+            media_type=media_type,
+            mime_type="image/jpeg" if is_image else "video/mp4",
+            file_size=12,
+            sha256_hex="a" * 64,
+        )
+        self.session.add(asset)
+        self.session.commit()
+        return asset
+
+    def test_authenticated_upload_persists_only_verified_owner_and_hash(self):
+        content = b"\xff\xd8\xffimage-data"
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(
+                os.environ,
+                {
+                    "MEDIA_STORAGE_DIR": directory,
+                    "PUBLIC_MEDIA_BASE_URL": "https://media.example",
+                },
+                clear=False,
+            ):
+                response = self.client.post(
+                    "/media/upload",
+                    data={
+                        "media_type": "image",
+                        "owner_user_id": self.other_user_id,
+                    },
+                    files={"file": ("photo.jpg", content, "image/jpeg")},
+                )
+
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            asset = self.session.get(MediaAsset, body["media_asset_id"])
+            self.assertEqual(asset.owner_user_id, USER.internal_user_id)
+            self.assertEqual(asset.storage_key, body["filename"])
+            self.assertEqual(asset.media_type, "image")
+            self.assertEqual(asset.mime_type, "image/jpeg")
+            self.assertEqual(asset.file_size, len(content))
+            self.assertEqual(asset.sha256_hex, hashlib.sha256(content).hexdigest())
+            self.assertIsNotNone(asset.created_at)
+            self.assertEqual(body["sha256_hex"], asset.sha256_hex)
+            self.assertEqual(body["created_at"], main._utc_isoformat(asset.created_at))
+            self.assertTrue((Path(directory) / asset.storage_key).is_file())
+
+    def test_heic_multipart_upload_returns_unsupported_image_422(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(
+                os.environ,
+                {
+                    "MEDIA_STORAGE_DIR": directory,
+                    "PUBLIC_MEDIA_BASE_URL": "https://media.example",
+                },
+                clear=False,
+            ):
+                response = self.client.post(
+                    "/media/upload",
+                    data={"media_type": "image"},
+                    files={
+                        "file": (
+                            "photo.heic",
+                            b"\x00\x00\x00\x18ftypheic",
+                            "image/heic",
+                        )
+                    },
+                )
+
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(
+                response.json()["detail"],
+                "Unsupported image format. Please upload a JPEG or PNG image.",
+            )
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_listing_and_detail_are_scoped_to_authenticated_owner(self):
+        own_asset = self.add_asset()
+        other_asset = self.add_asset(owner_user_id=self.other_user_id)
+        with patch.dict(
+            os.environ,
+            {"PUBLIC_MEDIA_BASE_URL": "https://media.example"},
+            clear=False,
+        ):
+            listing = self.client.get("/media/assets")
+            own_detail = self.client.get(
+                "/media/assets/{}".format(own_asset.id)
+            )
+            foreign_detail = self.client.get(
+                "/media/assets/{}".format(other_asset.id)
+            )
+
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual(listing.json()["total"], 1)
+        self.assertEqual(
+            [item["media_asset_id"] for item in listing.json()["items"]],
+            [own_asset.id],
+        )
+        self.assertEqual(own_detail.status_code, 200)
+        self.assertEqual(own_detail.json()["media_asset_id"], own_asset.id)
+        self.assertEqual(foreign_detail.status_code, 404)
+
+    def test_post_resolves_owned_asset_url_server_side(self):
+        asset = self.add_asset()
+        request = PostCreate(
+            caption="managed image",
+            platform="instagram",
+            media_type="image",
+            media_asset_id=asset.id,
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"PUBLIC_MEDIA_BASE_URL": "https://media.example"},
+                clear=False,
+            ),
+            patch.object(main, "validate_public_image_url"),
+        ):
+            result = main.create_post(request, db=self.session, current_user=USER)
+
+        post = self.session.get(Post, result["post_id"])
+        self.assertEqual(post.media_asset_id, asset.id)
+        self.assertEqual(
+            post.media_url,
+            "https://media.example/media/{}".format(asset.storage_key),
+        )
+
+    def test_foreign_media_asset_is_rejected(self):
+        asset = self.add_asset(owner_user_id=self.other_user_id)
+        request = PostCreate(
+            caption="foreign image",
+            platform="instagram",
+            media_type="image",
+            media_asset_id=asset.id,
+        )
+        with self.assertRaises(HTTPException) as raised:
+            main.create_post(request, db=self.session, current_user=USER)
+        self.assertEqual(raised.exception.status_code, 404)
+
+    def test_managed_url_variations_are_rejected_without_asset_id(self):
+        storage_key = "{}.jpg".format(uuid4().hex)
+        urls = (
+            "https://media.example/media/{}".format(storage_key),
+            "https://MEDIA.EXAMPLE/%6dedia/{}?download=1".format(storage_key),
+            "https://media.example//media/{}".format(storage_key),
+            "https://media.example/foo/../media/{}".format(storage_key),
+            "https://cdn.example/media/{}".format(storage_key),
+        )
+        for media_url in urls:
+            with self.subTest(media_url=media_url):
+                request = PostCreate(
+                    caption="managed image",
+                    platform="instagram",
+                    media_type="image",
+                    media_url=media_url,
+                )
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"PUBLIC_MEDIA_BASE_URL": "https://media.example"},
+                        clear=False,
+                    ),
+                    patch.object(main, "validate_public_image_url") as validate,
+                ):
+                    with self.assertRaises(HTTPException) as raised:
+                        main.create_post(
+                            request,
+                            db=self.session,
+                            current_user=USER,
+                        )
+                self.assertEqual(raised.exception.status_code, 422)
+                validate.assert_not_called()
+
+    def test_managed_url_cannot_override_an_owned_asset_id(self):
+        asset = self.add_asset()
+        request = PostCreate(
+            caption="managed image",
+            platform="instagram",
+            media_type="image",
+            media_asset_id=asset.id,
+            media_url="https://media.example/media/{}?download=1".format(
+                asset.storage_key
+            ),
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"PUBLIC_MEDIA_BASE_URL": "https://media.example"},
+                clear=False,
+            ),
+            self.assertRaises(HTTPException) as raised,
+        ):
+            main.create_post(request, db=self.session, current_user=USER)
+        self.assertEqual(raised.exception.status_code, 422)
+
+    def test_media_type_must_match_selected_asset(self):
+        asset = self.add_asset(media_type="image")
+        request = PostCreate(
+            caption="wrong media type",
+            platform="instagram",
+            media_type="video",
+            media_asset_id=asset.id,
+        )
+        with self.assertRaises(HTTPException) as raised:
+            main.create_post(request, db=self.session, current_user=USER)
+        self.assertEqual(raised.exception.status_code, 422)
+
+    def test_database_failure_removes_only_the_new_upload(self):
+        existing_key = "{}.jpg".format(uuid4().hex)
+        content = b"\xff\xd8\xffnew-upload"
+        with tempfile.TemporaryDirectory() as directory:
+            existing_file = Path(directory) / existing_key
+            existing_file.write_bytes(b"existing")
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "MEDIA_STORAGE_DIR": directory,
+                        "PUBLIC_MEDIA_BASE_URL": "https://media.example",
+                    },
+                    clear=False,
+                ),
+                patch.object(
+                    self.session,
+                    "commit",
+                    side_effect=SQLAlchemyError("simulated database failure"),
+                ),
+            ):
+                response = self.client.post(
+                    "/media/upload",
+                    data={"media_type": "image"},
+                    files={"file": ("photo.jpg", content, "image/jpeg")},
+                )
+
+            self.assertEqual(response.status_code, 503)
+            self.assertTrue(existing_file.is_file())
+            self.assertEqual(existing_file.read_bytes(), b"existing")
+            self.assertEqual(list(Path(directory).glob("*.jpg")), [existing_file])
+            self.assertEqual(
+                self.session.query(MediaAsset)
+                .filter(MediaAsset.owner_user_id == USER.internal_user_id)
+                .count(),
+                0,
+            )
+
+    def test_upload_rejects_unauthenticated_request(self):
+        main.app.dependency_overrides.pop(main.get_current_user, None)
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(
+                os.environ,
+                {
+                    "MEDIA_STORAGE_DIR": directory,
+                    "PUBLIC_MEDIA_BASE_URL": "https://media.example",
+                },
+                clear=False,
+            ):
+                response = self.client.post(
+                    "/media/upload",
+                    data={"media_type": "image"},
+                    files={
+                        "file": (
+                            "photo.jpg",
+                            b"\xff\xd8\xffimage-data",
+                            "image/jpeg",
+                        )
+                    },
+                )
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        self.assertEqual(response.status_code, 401)
 
 
 class PostIdentityAndHistoryTests(unittest.TestCase):
@@ -643,6 +1044,81 @@ class VideoPublishingTests(unittest.TestCase):
             },
         )
         self.assertNotIn("private-token", request.full_url)
+
+    def test_managed_facebook_image_still_publishes_as_a_photo(self):
+        asset = MediaAsset(
+            id=str(uuid4()),
+            owner_user_id=USER.internal_user_id,
+            storage_key="{}.jpg".format(uuid4().hex),
+            media_type="image",
+            mime_type="image/jpeg",
+            file_size=12,
+            sha256_hex="a" * 64,
+        )
+        self.session.add(asset)
+        self.session.commit()
+        request = PostCreate(
+            caption="photo regression",
+            platform="facebook",
+            media_type="image",
+            facebook_page_id="page-id",
+            media_asset_id=asset.id,
+        )
+
+        with (
+            patch.dict(
+                os.environ,
+                {"PUBLIC_MEDIA_BASE_URL": "https://media.example"},
+                clear=False,
+            ),
+            patch.object(main, "validate_facebook_image_url"),
+        ):
+            created = main.create_post(
+                request,
+                db=self.session,
+                current_user=USER,
+            )
+
+        resolved_url = "https://media.example/media/{}".format(asset.storage_key)
+        with (
+            patch.object(
+                main,
+                "get_facebook_publish_api_key",
+                return_value="publish-key",
+            ),
+            patch.object(
+                main,
+                "_get_facebook_credentials_for_post",
+                return_value=("page-id", "page-token"),
+            ),
+            patch.object(main, "get_facebook_graph_api_version", return_value="v27.0"),
+            patch.object(main, "validate_facebook_image_url"),
+            patch.object(
+                main,
+                "publish_page_photo",
+                return_value="facebook-photo-id",
+            ) as publish_photo,
+            patch.object(
+                main,
+                "get_facebook_permalink",
+                return_value="https://facebook.example/photo",
+            ),
+        ):
+            result = main.publish_facebook_post(
+                created["post_id"],
+                self.session,
+                x_facebook_publish_key="publish-key",
+                current_user=USER,
+            )
+
+        self.assertEqual(result["facebook_post_id"], "facebook-photo-id")
+        publish_photo.assert_called_once_with(
+            "page-token",
+            "page-id",
+            resolved_url,
+            "photo regression",
+            "v27.0",
+        )
 
     def test_instagram_video_and_reel_publishing_are_disabled_before_claim(self):
         for media_type in ("video", "reel"):

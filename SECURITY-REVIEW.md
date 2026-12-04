@@ -49,3 +49,45 @@ item 9, so no additional clauses were inferred.
 - An unguessable capability URL is a bearer credential until it expires. The
   reviewed code redacts its query from the ASGI scope, but external proxy/CDN
   access logs still require query-parameter redaction.
+
+## Remediation and deployment logging requirements
+
+The terminal-job/Page-credential and static-path findings above were addressed
+in the subsequent delivery-hardening work. Public static media now permits
+safe JPEG/PNG basenames only and verifies image signatures; MP4 content remains
+unavailable through that route. Legacy local video posts without an owned
+`MediaAsset` binding are intentionally not given a compatibility file route:
+the post row alone does not bind a storage file to a registered owner, size,
+and SHA-256 digest. Such videos fail closed unless separately reviewed and
+registered through a separately approved process that can verify the original
+owner and file contents; this work does not perform that registration.
+
+The ASGI middleware removes the capability query from the scope, and the
+application installs a Uvicorn access-log filter that omits query strings for
+the delivery route and requests carrying a `cap` parameter. Error responses
+remain generic and the delivery route does not redirect with the capability.
+These controls do not apply before traffic reaches the application:
+
+- **Reverse proxies:** log the URI path only; do not log the full request
+  target, query string, or arguments for video delivery requests. For Nginx,
+  prefer `$uri` over `$request`, `$request_uri`, or `$args`.
+- **CDNs:** redact or omit the `cap` query parameter in access logs, analytics,
+  traces, and error reports. Honor the origin's `Cache-Control: private,
+  no-store` response and do not cache capability responses.
+- **ngrok/tunnels:** disable request inspection or traffic logging where
+  possible; otherwise restrict access and retention and ensure the `cap`
+  query is redacted before logs or traces are exported.
+
+Capability URLs are bearer credentials until their 15-minute expiry. Operators
+must apply these upstream controls independently of the application filter.
+
+Facebook video publication verification reads the connected Page's Feed.
+Page connection authorization must include `pages_read_user_content` alongside
+the existing publishing permissions; when a Login Configuration ID is used,
+configure that permission in Meta's Login Configuration. Permission
+diagnostics report missing grants without disabling existing photo publishing.
+Already-stored Page credentials are not assumed to include a newly granted
+permission; reconnect the Page to issue and store a credential with the grant.
+Video publication is recorded only when the Page Feed confirms the exact
+persisted video attachment, Page identity, published state, post ID, and
+permalink. A direct Video status response alone is not publication evidence.

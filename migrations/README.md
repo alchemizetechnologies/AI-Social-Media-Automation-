@@ -450,6 +450,65 @@ database have been verified:
 psql -h localhost -p 5432 -U postgres -d socialmedia -v ON_ERROR_STOP=1 -f migrations/postgres/008_add_facebook_page_connections.sql
 ```
 
+## Instagram account connection database foundation
+
+`postgres/010_add_instagram_account_connections.sql` additively creates
+`instagram_account_credentials` and `instagram_oauth_connection_states`, and
+adds the nullable `posts.instagram_account_id` target. Instagram account IDs
+are separate from `posts.facebook_page_id`. The owner/account unique
+constraint permits one user to connect multiple Instagram accounts, while a
+composite post foreign key prevents a post from targeting an account that is
+not connected to that post's owner. Legacy posts are not backfilled and keep a
+`NULL` Instagram target.
+
+Instagram credentials use a separate AES-GCM key and associated-data domain
+from Facebook Page credentials. Provision
+`INSTAGRAM_ACCOUNT_TOKEN_ENCRYPTION_KEY` through the deployment secret manager
+as a base64-encoded 32-byte key before implementing account connection. Keep
+the key separate from Facebook credential and backend session keys; never put
+its value in source control or logs. Disconnection is a soft transition that
+clears the encrypted token and expiry while retaining the account row for
+referential integrity with existing posts.
+
+OAuth state records contain only a SHA-256 state hash and are bound by
+composite foreign key to the authenticated internal user and matching backend
+session. They expire and support single-use consumption. This migration does
+not add a pending-token table.
+
+This migration must only be considered after verifying that migrations 005
+through 009 are applied to the intended PostgreSQL database. Back up the
+database, confirm the backup is restorable, review the target schema, and test
+the migration on a non-production copy before an approved deployment. This
+phase does not apply the migration. When deployment is explicitly approved,
+the command is:
+
+```powershell
+psql -h localhost -p 5432 -U postgres -d socialmedia -v ON_ERROR_STOP=1 -f migrations/postgres/010_add_instagram_account_connections.sql
+```
+
+## Instagram Unified Login business connection database foundation
+
+`postgres/011_add_instagram_business_connections.sql` adds the
+owner-scoped `instagram_business_connections` parent, which stores one
+AES-GCM-encrypted system-user token per owner, client business ID, and
+configuration ID. It supports explicit `never` and `finite` expiry modes;
+unknown expiry must not be stored as non-expiring. Verified grants are recorded
+separately from requested permissions in
+`instagram_business_connection_permissions`.
+
+The migration adds a nullable owner-bound business-connection reference to
+`instagram_account_credentials`. Unified Login account rows refer to their
+shared parent token rather than storing a copy. Existing per-account
+credentials and the posts-to-account foreign key are retained. The migration
+backfills a disconnection timestamp for already-inactive credential rows so a
+later reconnect will not silently reactivate them. It does not alter Facebook
+tables or records.
+
+Migration 011 is created but has not been applied to any database. It must
+first be tested against a disposable PostgreSQL database using the opt-in
+`test_instagram_business_postgres.py` tests. Do not run it against the
+application database without a separate backup, review, and explicit approval.
+
 ## Facebook video jobs and owned media foundation
 
 `postgres/009_add_facebook_video_jobs_and_media_assets.sql` adds the nullable
@@ -504,9 +563,23 @@ asset ID when associating managed media with a post, and revalidate the
 association before publishing. The nullable asset association deliberately
 preserves legacy posts, but application code must not treat an unowned legacy
 URL as proof of upload ownership. Existing photo publishing remains unchanged.
-Facebook video publishing must remain disabled until the standard Page-video
-status contract is verified and the publishing/reconciliation implementation
-is separately approved.
+The read-only Facebook video verifier treats the direct Video node status as
+advisory: the official [Video reference](https://developers.facebook.com/docs/graph-api/reference/video/)
+does not document the requested `status` or `permalink_url` fields, and the
+[Page Videos edge](https://developers.facebook.com/docs/graph-api/reference/page/videos/)
+does not support reading that edge. Publication therefore requires matching
+published-Page-Feed evidence from
+[`/{page-id}/feed`](https://developers.facebook.com/docs/graph-api/reference/page/feed/),
+including the owner Page, published flag, video attachment target, post ID,
+and permalink. Feed reads require `pages_read_engagement` and
+`pages_read_user_content`. When using a Login Configuration ID, configure the
+new permission there; existing stored Page credentials are not assumed to
+contain it and must be reauthorized before that permission is available.
+
+The worker and real Meta submission/polling switches remain disabled by
+default. Do not enable them until the required Page permission, deployed
+credentials, isolated PostgreSQL trigger tests, and operational reconciliation
+process have been reviewed.
 
 The migration preconditions verify the relevant column types, exact owner/Page
 unique and foreign-key definitions from migrations 007 and 008, and the

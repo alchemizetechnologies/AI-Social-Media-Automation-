@@ -12,6 +12,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    JSON,
     LargeBinary,
     SmallInteger,
     String,
@@ -21,7 +22,8 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.orm import validates
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import relationship, validates
 from database import Base
 
 
@@ -122,6 +124,257 @@ class FacebookPageCredential(Base):
     )
 
 
+class InstagramBusinessConnection(Base):
+    __tablename__ = "instagram_business_connections"
+    __table_args__ = (
+        UniqueConstraint(
+            "internal_user_id",
+            "client_business_id",
+            "config_id",
+            name="uq_instagram_business_connections_owner_business_config",
+        ),
+        UniqueConstraint(
+            "id",
+            "internal_user_id",
+            name="uq_instagram_business_connections_id_owner",
+        ),
+        CheckConstraint(
+            "length(client_business_id) > 0",
+            name="ck_instagram_business_connections_business_id_nonempty",
+        ),
+        CheckConstraint(
+            "length(config_id) > 0",
+            name="ck_instagram_business_connections_config_id_nonempty",
+        ),
+        CheckConstraint(
+            "encryption_key_version > 0",
+            name="ck_instagram_business_connections_key_version_positive",
+        ),
+        CheckConstraint(
+            "token_version > 0",
+            name="ck_instagram_business_connections_token_version_positive",
+        ),
+        CheckConstraint(
+            "connection_status IN "
+            "('active', 'disconnected', 'revoked', 'reauth_required')",
+            name="ck_instagram_business_connections_status",
+        ),
+        CheckConstraint(
+            "(token_expiry_kind = 'never' AND token_expires_at IS NULL) OR "
+            "(token_expiry_kind = 'finite' AND token_expires_at IS NOT NULL)",
+            name="ck_instagram_business_connections_expiry_kind",
+        ),
+        CheckConstraint(
+            "connection_status = 'active' "
+            "AND encrypted_system_user_token IS NOT NULL OR "
+            "connection_status <> 'active' "
+            "AND encrypted_system_user_token IS NULL",
+            name="ck_instagram_business_connections_active_token_consistency",
+        ),
+        Index(
+            "ix_instagram_business_connections_owner_status",
+            "internal_user_id",
+            "connection_status",
+        ),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    internal_user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    client_business_id = Column(String(255), nullable=False)
+    config_id = Column(String(255), nullable=False)
+    encrypted_system_user_token = Column(LargeBinary, nullable=True)
+    encryption_key_version = Column(
+        SmallInteger,
+        nullable=False,
+        default=1,
+        server_default=text("1"),
+    )
+    token_expiry_kind = Column(String(8), nullable=False)
+    token_expires_at = Column(DateTime(timezone=True), nullable=True)
+    token_version = Column(Integer, nullable=False, default=1, server_default=text("1"))
+    connection_status = Column(
+        String(24),
+        nullable=False,
+        default="active",
+        server_default=text("'active'"),
+    )
+    last_disconnected_at = Column(DateTime(timezone=True), nullable=True)
+    last_revoked_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.current_timestamp(),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=func.current_timestamp(),
+        server_default=func.current_timestamp(),
+    )
+
+    account_credentials = relationship(
+        "InstagramAccountCredential",
+        back_populates="business_connection",
+    )
+    permissions = relationship(
+        "InstagramBusinessConnectionPermission",
+        back_populates="business_connection",
+        cascade="all, delete-orphan",
+    )
+
+
+class InstagramBusinessConnectionPermission(Base):
+    __tablename__ = "instagram_business_connection_permissions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["business_connection_id", "internal_user_id"],
+            [
+                "instagram_business_connections.id",
+                "instagram_business_connections.internal_user_id",
+            ],
+            ondelete="CASCADE",
+            name="fk_instagram_business_connection_permissions_owner",
+        ),
+        CheckConstraint(
+            "length(permission) > 0",
+            name="ck_instagram_business_connection_permissions_nonempty",
+        ),
+        CheckConstraint(
+            "verified_granted_at IS NULL OR verified_granted_at >= requested_at",
+            name="ck_instagram_business_connection_permission_grant_verified",
+        ),
+        Index(
+            "ix_instagram_business_connection_permissions_owner",
+            "internal_user_id",
+            "business_connection_id",
+        ),
+    )
+
+    business_connection_id = Column(
+        String(36),
+        primary_key=True,
+    )
+    internal_user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    permission = Column(String(128), primary_key=True)
+    requested_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.current_timestamp(),
+    )
+    verified_granted_at = Column(DateTime(timezone=True), nullable=True)
+
+    business_connection = relationship(
+        "InstagramBusinessConnection",
+        back_populates="permissions",
+    )
+
+
+class InstagramAccountCredential(Base):
+    __tablename__ = "instagram_account_credentials"
+    __table_args__ = (
+        UniqueConstraint(
+            "internal_user_id",
+            "instagram_user_id",
+            name="uq_instagram_account_credentials_user_account",
+        ),
+        CheckConstraint(
+            "length(instagram_user_id) > 0",
+            name="ck_instagram_account_credentials_account_id_nonempty",
+        ),
+        CheckConstraint(
+            "encryption_key_version > 0",
+            name="ck_instagram_account_credentials_key_version_positive",
+        ),
+        CheckConstraint(
+            "(is_active AND (encrypted_access_token IS NOT NULL "
+            "OR business_connection_id IS NOT NULL)) OR "
+            "(NOT is_active AND encrypted_access_token IS NULL)",
+            name="ck_instagram_account_credentials_active_token_consistency",
+        ),
+        Index(
+            "ix_instagram_account_credentials_owner_active",
+            "internal_user_id",
+            "is_active",
+        ),
+        Index(
+            "ix_instagram_account_credentials_business_connection",
+            "internal_user_id",
+            "business_connection_id",
+            "is_active",
+        ),
+        ForeignKeyConstraint(
+            ["business_connection_id", "internal_user_id"],
+            [
+                "instagram_business_connections.id",
+                "instagram_business_connections.internal_user_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_instagram_account_credentials_business_connection_owner",
+        ),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    internal_user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    business_connection_id = Column(String(36), nullable=True)
+    instagram_user_id = Column(String(255), nullable=False)
+    instagram_username = Column(String(255), nullable=True)
+    account_type = Column(String(32), nullable=True)
+    encrypted_access_token = Column(LargeBinary, nullable=True)
+    token_expires_at = Column(DateTime(timezone=True), nullable=True)
+    granted_permissions = Column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+    )
+    encryption_key_version = Column(
+        SmallInteger,
+        nullable=False,
+        default=1,
+        server_default=text("1"),
+    )
+    is_active = Column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("TRUE"),
+    )
+    account_disconnected_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.current_timestamp(),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=func.current_timestamp(),
+        server_default=func.current_timestamp(),
+    )
+
+    business_connection = relationship(
+        "InstagramBusinessConnection",
+        back_populates="account_credentials",
+    )
+
+
 class FacebookOAuthConnectionState(Base):
     __tablename__ = "facebook_oauth_connection_states"
     __table_args__ = (
@@ -150,6 +403,53 @@ class FacebookOAuthConnectionState(Base):
         ),
         Index(
             "ix_facebook_oauth_connection_states_expires_at",
+            "expires_at",
+        ),
+    )
+
+    state_hash = Column(String(64), primary_key=True)
+    internal_user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    session_id_hash = Column(
+        String(64),
+        ForeignKey("backend_sessions.session_id_hash", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.current_timestamp(),
+    )
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    consumed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class InstagramOAuthConnectionState(Base):
+    __tablename__ = "instagram_oauth_connection_states"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["session_id_hash", "internal_user_id"],
+            [
+                "backend_sessions.session_id_hash",
+                "backend_sessions.internal_user_id",
+            ],
+            ondelete="CASCADE",
+            name="fk_instagram_oauth_connection_state_session_owner",
+        ),
+        CheckConstraint(
+            "expires_at > created_at",
+            name="ck_instagram_oauth_connection_state_expiry",
+        ),
+        CheckConstraint(
+            "length(state_hash) = 64",
+            name="ck_instagram_oauth_connection_state_hash",
+        ),
+        Index(
+            "ix_instagram_oauth_connection_states_expires_at",
             "expires_at",
         ),
     )
@@ -308,6 +608,11 @@ class Post(Base):
             "facebook_page_id",
         ),
         Index(
+            "ix_posts_owner_instagram_account_id",
+            "owner_user_id",
+            "instagram_account_id",
+        ),
+        Index(
             "ix_posts_owner_media_asset_id",
             "owner_user_id",
             "media_asset_id",
@@ -331,6 +636,15 @@ class Post(Base):
             name="fk_posts_owner_facebook_page",
         ),
         ForeignKeyConstraint(
+            ["owner_user_id", "instagram_account_id"],
+            [
+                "instagram_account_credentials.internal_user_id",
+                "instagram_account_credentials.instagram_user_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_posts_owner_instagram_account",
+        ),
+        ForeignKeyConstraint(
             ["media_asset_id", "owner_user_id", "media_type"],
             [
                 "media_assets.id",
@@ -344,6 +658,10 @@ class Post(Base):
         CheckConstraint(
             "facebook_page_id IS NULL OR owner_user_id IS NOT NULL",
             name="ck_posts_facebook_page_requires_owner",
+        ),
+        CheckConstraint(
+            "instagram_account_id IS NULL OR owner_user_id IS NOT NULL",
+            name="ck_posts_instagram_account_requires_owner",
         ),
         CheckConstraint(
             "media_asset_id IS NULL OR owner_user_id IS NOT NULL",
@@ -363,6 +681,7 @@ class Post(Base):
         nullable=True,
     )
     facebook_page_id = Column(String(255), nullable=True)
+    instagram_account_id = Column(String(255), nullable=True)
     media_asset_id = Column(Uuid(as_uuid=False), nullable=True)
     user_name = Column(String(255), nullable=True)
     media_type = Column(String(16), nullable=False, default="unknown")

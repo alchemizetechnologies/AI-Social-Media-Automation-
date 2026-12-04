@@ -1,8 +1,14 @@
 
 import hmac
 import logging
+import os
+import re
+import stat
+import threading
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal
+from uuid import UUID, uuid4
 
 from fastapi import (
     FastAPI,
@@ -20,6 +26,7 @@ from fastapi.openapi.docs import (
     get_swagger_ui_oauth2_redirect_html,
 )
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 from sqlalchemy import and_, exists, or_, select, update
@@ -46,6 +53,38 @@ from facebook_connection_state import (
     is_facebook_connection_state_pending,
     lock_active_facebook_connection_session,
     store_pending_facebook_connection,
+)
+from instagram_connection_state import (
+    INSTAGRAM_CONNECTION_STATE_TTL_SECONDS,
+    InstagramConnectionStateError,
+    cleanup_instagram_connection_states,
+    consume_instagram_connection_state,
+    create_instagram_connection_state,
+    is_instagram_connection_state_pending,
+)
+from instagram_credentials import (
+    InstagramCredentialError,
+    disconnect_instagram_account_credential,
+)
+from instagram_business_credentials import (
+    InstagramBusinessAccount,
+    InstagramBusinessConnectionConcurrencyError,
+    InstagramBusinessConnectionConflict,
+    InstagramBusinessCredentialError,
+    disconnect_instagram_business_account,
+    disconnect_instagram_business_connection,
+    store_instagram_business_connection,
+)
+from facebook_video_delivery import (
+    FACEBOOK_VIDEO_DELIVERY_PATH,
+    FacebookVideoCapabilityLogRedactionMiddleware,
+    FacebookVideoDeliveryConfigurationError,
+    FacebookVideoDeliveryFileError,
+    InvalidFacebookVideoCapability,
+    VideoSnapshotCapacityError,
+    VerifiedVideoSnapshot,
+    open_verified_video_snapshot,
+    resolve_facebook_video_delivery_asset,
 )
 from identity_resolution import IdentityResolutionError, resolve_internal_user_id
 from facebook_publishing import (
@@ -100,16 +139,45 @@ from instagram_publishing import (
     validate_public_video_url,
     wait_for_container,
 )
+from instagram_oauth import (
+    INSTAGRAM_CONNECTION_STATE_COOKIE,
+    INSTAGRAM_REQUIRED_PERMISSIONS,
+    InstagramOAuthError,
+    begin_instagram_login,
+    complete_instagram_unified_login,
+    get_instagram_oauth_settings,
+)
 from media_storage import (
+    MAX_IMAGE_BYTES,
     MediaStorageConfigurationError,
     MediaUploadError,
+    _media_type_from_signature,
+    delete_uploaded_media,
     get_media_storage_dir,
+    is_managed_media_url,
+    public_media_url,
     save_uploaded_media,
 )
-from models import BackendSessionRecord, FacebookPageCredential, Post
-from schma import FacebookPageTargetUpdate, PostCreate
+from models import (
+    BackendSessionRecord,
+    FacebookPageCredential,
+    FacebookVideoJob,
+    InstagramAccountCredential,
+    InstagramBusinessConnection,
+    InstagramBusinessConnectionPermission,
+    MediaAsset,
+    Post,
+)
+from schma import (
+    FacebookPageTargetUpdate,
+    InstagramAccountConnectionResponse,
+    InstagramConnectionStartResponse,
+    InstagramConnectionsResponse,
+    PostCreate,
+)
 
 app = FastAPI(docs_url=None)
+app.add_middleware(FacebookVideoCapabilityLogRedactionMiddleware)
 logger = logging.getLogger(__name__)
 
 
@@ -142,6 +210,7 @@ class FacebookPagePermissionDiagnostics(BaseModel):
     pages_show_list: Literal["granted", "declined", "not_returned"]
     pages_read_engagement: Literal["granted", "declined", "not_returned"]
     pages_manage_posts: Literal["granted", "declined", "not_returned"]
+    pages_read_user_content: Literal["granted", "declined", "not_returned"]
 
 
 class FacebookPageConnectionDiagnosticsResponse(BaseModel):
@@ -174,6 +243,26 @@ def _facebook_connection_response(
     if clear_state_cookie:
         response.delete_cookie(
             FACEBOOK_PAGE_CONNECTION_STATE_COOKIE,
+            path="/",
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
+    return response
+
+
+def _instagram_connection_response(
+    payload: dict[str, object],
+    status_code: int = 200,
+    clear_state_cookie: bool = False,
+) -> JSONResponse:
+    response = JSONResponse(payload, status_code=status_code)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if clear_state_cookie:
+        response.delete_cookie(
+            INSTAGRAM_CONNECTION_STATE_COOKIE,
             path="/",
             secure=True,
             httponly=True,
@@ -254,7 +343,13 @@ def swagger_ui_oauth2_redirect():
     return get_swagger_ui_oauth2_redirect_html()
 
 
+def _video_asset_preview_url(media_asset_id: str) -> str:
+    return "/media/assets/{}/content".format(media_asset_id)
+
+
 def _media_url(post: Post) -> str | None:
+    if post.media_asset_id and post.media_type in {"video", "reel"}:
+        return _video_asset_preview_url(str(post.media_asset_id))
     return post.media_url or post.image_url
 
 
@@ -298,6 +393,7 @@ def _post_response(post: Post) -> dict[str, object]:
     media_url = _media_url(post)
     return {
         "post_id": post.id,
+        "media_asset_id": post.media_asset_id,
         "user_id": post.user_id,
         "user_name": post.user_name,
         "media_type": post.media_type or "unknown",
@@ -315,6 +411,53 @@ def _post_response(post: Post) -> dict[str, object]:
         "instagram_status": post.instagram_status,
         "facebook_status": post.facebook_status,
         "image_url": media_url,
+    }
+
+
+def _facebook_video_job_response(
+    job: FacebookVideoJob,
+    post: Post,
+) -> dict[str, object]:
+    return {
+        "post_id": job.post_id,
+        "state": job.state,
+        "phase": job.phase,
+        "facebook_video_id": post.facebook_video_id,
+        "facebook_post_id": post.facebook_post_id,
+        "facebook_permalink": post.facebook_permalink,
+        "created_at": _utc_isoformat(job.created_at),
+        "updated_at": _utc_isoformat(job.updated_at),
+        "last_polled_at": _utc_isoformat(job.last_polled_at),
+        "next_poll_at": _utc_isoformat(job.next_poll_at),
+        "completed_at": _utc_isoformat(job.completed_at),
+        "meta_publish_verified_at": _utc_isoformat(
+            job.meta_publish_verified_at
+        ),
+        "status_url": f"/posts/{job.post_id}/publish/facebook/video",
+    }
+
+
+def _media_asset_response(asset: MediaAsset) -> dict[str, object]:
+    if asset.media_type in {"video", "reel"}:
+        media_url = _video_asset_preview_url(str(asset.id))
+    else:
+        try:
+            media_url = public_media_url(asset.storage_key)
+        except MediaStorageConfigurationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        except MediaUploadError:
+            raise HTTPException(
+                status_code=503,
+                detail="The media asset has an invalid storage key.",
+            ) from None
+    return {
+        "media_asset_id": str(asset.id),
+        "media_type": asset.media_type,
+        "mime_type": asset.mime_type,
+        "file_size": asset.file_size,
+        "sha256_hex": asset.sha256_hex,
+        "created_at": _utc_isoformat(asset.created_at),
+        "media_url": media_url,
     }
 
 
@@ -1065,6 +1208,7 @@ def diagnose_facebook_page_connection(
             pages_show_list=diagnostics.pages_show_list,
             pages_read_engagement=diagnostics.pages_read_engagement,
             pages_manage_posts=diagnostics.pages_manage_posts,
+            pages_read_user_content=diagnostics.pages_read_user_content,
         ),
         total_raw_pages=diagnostics.total_raw_pages,
         pages_with_valid_tasks=diagnostics.pages_with_valid_tasks,
@@ -1270,16 +1414,624 @@ def disconnect_facebook_page(
     return _facebook_connection_response({"disconnected": True})
 
 
+@app.post(
+    "/integrations/instagram/connect",
+    response_model=InstagramConnectionStartResponse,
+)
+def start_instagram_connection(
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    internal_user_id, session_id = _require_backend_session(current_user)
+    try:
+        get_instagram_oauth_settings()
+    except InstagramOAuthError as exc:
+        return _instagram_connection_response(
+            {"detail": exc.message},
+            exc.status_code,
+        )
+    try:
+        cleanup_instagram_connection_states(db)
+        state, _record = create_instagram_connection_state(
+            db,
+            internal_user_id,
+            session_id,
+        )
+    except InstagramConnectionStateError:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "An active backend session is required."},
+            401,
+            clear_state_cookie=True,
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "Instagram connection could not be started."},
+            503,
+            clear_state_cookie=True,
+        )
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "Instagram connection could not be started."},
+            503,
+            clear_state_cookie=True,
+        )
+
+    response = _instagram_connection_response(
+        InstagramConnectionStartResponse(
+            continuation_url="/integrations/instagram/continue"
+        ).model_dump()
+    )
+    response.set_cookie(
+        INSTAGRAM_CONNECTION_STATE_COOKIE,
+        state,
+        max_age=INSTAGRAM_CONNECTION_STATE_TTL_SECONDS,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="lax",
+    )
+    return response
+
+
+@app.get(
+    "/integrations/instagram/continue",
+    status_code=302,
+    response_class=RedirectResponse,
+    responses={
+        302: {"description": "Redirect to Instagram authorization."},
+        400: {"description": "The connection flow cookie is missing."},
+        410: {"description": "The connection flow is expired or unavailable."},
+        503: {"description": "The connection flow could not be verified."},
+    },
+)
+def continue_instagram_connection(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    internal_user_id, session_id = _require_backend_session(current_user)
+    state = request.cookies.get(INSTAGRAM_CONNECTION_STATE_COOKIE)
+    if not state:
+        return _instagram_connection_response(
+            {"detail": "An active Instagram connection flow is required."},
+            400,
+            clear_state_cookie=True,
+        )
+
+    try:
+        pending = is_instagram_connection_state_pending(
+            db,
+            state,
+            internal_user_id,
+            session_id,
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "Instagram connection state could not be verified."},
+            503,
+            clear_state_cookie=True,
+        )
+    if not pending:
+        return _instagram_connection_response(
+            {"detail": "Instagram connection state is expired or unavailable."},
+            410,
+            clear_state_cookie=True,
+        )
+
+    try:
+        authorization_url = begin_instagram_login(state)
+    except InstagramOAuthError as exc:
+        return _instagram_connection_response(
+            {"detail": exc.message},
+            exc.status_code,
+            clear_state_cookie=True,
+        )
+
+    response = RedirectResponse(authorization_url, status_code=302)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@app.get("/integrations/instagram/callback")
+def instagram_connection_callback(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    query = request.query_params
+    states = query.getlist("state")
+    codes = query.getlist("code")
+    oauth_errors = query.getlist("error")
+    request.scope["query_string"] = b""
+
+    internal_user_id, session_id = _require_backend_session(current_user)
+    state = states[0] if len(states) == 1 else None
+    state_cookie = request.cookies.get(INSTAGRAM_CONNECTION_STATE_COOKIE)
+    if (
+        not state
+        or not state_cookie
+        or len(state) > 256
+        or len(state_cookie) > 256
+    ):
+        return _instagram_connection_response(
+            {"detail": "Instagram connection state is invalid or expired."},
+            400,
+            clear_state_cookie=True,
+        )
+    try:
+        states_match = hmac.compare_digest(
+            state.encode("utf-8"),
+            state_cookie.encode("utf-8"),
+        )
+    except UnicodeError:
+        states_match = False
+    if not states_match:
+        return _instagram_connection_response(
+            {"detail": "Instagram connection state is invalid or expired."},
+            400,
+            clear_state_cookie=True,
+        )
+
+    try:
+        consumed = consume_instagram_connection_state(
+            db,
+            state,
+            internal_user_id,
+            session_id,
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "Instagram connection state could not be verified."},
+            503,
+            clear_state_cookie=True,
+        )
+    if not consumed:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "Instagram connection state is invalid or expired."},
+            400,
+            clear_state_cookie=True,
+        )
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "Instagram connection state could not be verified."},
+            503,
+            clear_state_cookie=True,
+        )
+
+    if oauth_errors or len(codes) != 1 or not codes[0]:
+        return _instagram_connection_response(
+            {"detail": "Instagram authorization was not completed."},
+            400,
+            clear_state_cookie=True,
+        )
+
+    try:
+        oauth_settings = get_instagram_oauth_settings()
+        authorization = complete_instagram_unified_login(
+            codes[0],
+            settings=oauth_settings,
+        )
+    except InstagramOAuthError as exc:
+        return _instagram_connection_response(
+            {"detail": "Instagram authorization could not be completed."},
+            exc.status_code,
+            clear_state_cookie=True,
+        )
+
+    try:
+        if not lock_active_facebook_connection_session(
+            db,
+            internal_user_id,
+            session_id,
+        ):
+            db.rollback()
+            return _instagram_connection_response(
+                {"detail": "The authenticated backend session is no longer active."},
+                401,
+                clear_state_cookie=True,
+            )
+        existing_connection = db.scalar(
+            select(InstagramBusinessConnection).where(
+                InstagramBusinessConnection.internal_user_id == internal_user_id,
+                InstagramBusinessConnection.client_business_id
+                == authorization.client_business_id,
+                InstagramBusinessConnection.config_id == oauth_settings.config_id,
+            )
+        )
+        expected_token_version = (
+            existing_connection.token_version
+            if existing_connection is not None
+            else None
+        )
+        connection = store_instagram_business_connection(
+            db,
+            internal_user_id,
+            client_business_id=authorization.client_business_id,
+            config_id=oauth_settings.config_id,
+            access_token=authorization.access_token,
+            accounts=[
+                InstagramBusinessAccount(
+                    instagram_user_id=account.instagram_user_id,
+                    username=account.username,
+                )
+                for account in authorization.accounts
+            ],
+            requested_permissions=INSTAGRAM_REQUIRED_PERMISSIONS,
+            verified_granted_permissions=authorization.granted_permissions,
+            token_expiry_kind=authorization.token_expiry_kind,
+            token_expires_at=authorization.token_expires_at,
+            expected_token_version=expected_token_version,
+        )
+        active_credentials = db.scalars(
+            select(InstagramAccountCredential)
+            .where(
+                InstagramAccountCredential.internal_user_id == internal_user_id,
+                InstagramAccountCredential.business_connection_id == connection.id,
+                InstagramAccountCredential.is_active.is_(True),
+            )
+            .order_by(InstagramAccountCredential.instagram_user_id)
+        ).all()
+        verified_permissions = db.scalars(
+            select(InstagramBusinessConnectionPermission.permission)
+            .where(
+                InstagramBusinessConnectionPermission.internal_user_id
+                == internal_user_id,
+                InstagramBusinessConnectionPermission.business_connection_id
+                == connection.id,
+                InstagramBusinessConnectionPermission.verified_granted_at.is_not(
+                    None
+                ),
+            )
+            .order_by(InstagramBusinessConnectionPermission.permission)
+        ).all()
+        db.commit()
+    except InstagramBusinessConnectionConcurrencyError:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "Instagram connection changed during reconnection. Retry."},
+            409,
+            clear_state_cookie=True,
+        )
+    except InstagramBusinessConnectionConflict:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "An Instagram account is already connected elsewhere."},
+            409,
+            clear_state_cookie=True,
+        )
+    except InstagramBusinessCredentialError:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "Instagram business credentials could not be stored."},
+            503,
+            clear_state_cookie=True,
+        )
+    except InstagramCredentialError:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "Instagram business credentials could not be stored."},
+            503,
+            clear_state_cookie=True,
+        )
+    except ValueError:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "Instagram business credentials could not be stored."},
+            502,
+            clear_state_cookie=True,
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        return _instagram_connection_response(
+            {"detail": "Instagram business credentials could not be stored."},
+            503,
+            clear_state_cookie=True,
+        )
+
+    account_responses = [
+        InstagramAccountConnectionResponse(
+            account_id=credential.instagram_user_id,
+            username=credential.instagram_username,
+            account_type=credential.account_type,
+            granted_permissions=list(verified_permissions),
+            token_expires_at=connection.token_expires_at,
+            business_connection_id=connection.id,
+            token_expiry_kind=connection.token_expiry_kind,
+        ).model_dump(mode="json")
+        for credential in active_credentials
+    ]
+    return _instagram_connection_response(
+        {
+            "connected": True,
+            "business_connection_id": connection.id,
+            "client_business_id": connection.client_business_id,
+            "accounts": account_responses,
+        },
+        clear_state_cookie=True,
+    )
+
+
+@app.get(
+    "/integrations/instagram/connections",
+    response_model=InstagramConnectionsResponse,
+)
+def get_instagram_connections(
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    internal_user_id = _require_internal_user_id(current_user)
+    now = datetime.now(timezone.utc)
+    try:
+        rows = db.execute(
+            select(
+                InstagramAccountCredential,
+                InstagramBusinessConnection,
+            )
+            .outerjoin(
+                InstagramBusinessConnection,
+                and_(
+                    InstagramBusinessConnection.id
+                    == InstagramAccountCredential.business_connection_id,
+                    InstagramBusinessConnection.internal_user_id
+                    == InstagramAccountCredential.internal_user_id,
+                ),
+            )
+            .where(
+                InstagramAccountCredential.internal_user_id == internal_user_id,
+                InstagramAccountCredential.is_active.is_(True),
+                or_(
+                    InstagramAccountCredential.business_connection_id.is_(None),
+                    and_(
+                        InstagramBusinessConnection.connection_status == "active",
+                        InstagramBusinessConnection.encrypted_system_user_token.is_not(
+                            None
+                        ),
+                        or_(
+                            InstagramBusinessConnection.token_expiry_kind == "never",
+                            and_(
+                                InstagramBusinessConnection.token_expiry_kind
+                                == "finite",
+                                InstagramBusinessConnection.token_expires_at > now,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            .order_by(
+                InstagramAccountCredential.instagram_username,
+                InstagramAccountCredential.instagram_user_id,
+            )
+        ).all()
+        connection_ids = {
+            business_connection.id
+            for _, business_connection in rows
+            if business_connection is not None
+        }
+        permissions_by_connection: dict[str, list[str]] = {}
+        if connection_ids:
+            permission_rows = db.execute(
+                select(
+                    InstagramBusinessConnectionPermission.business_connection_id,
+                    InstagramBusinessConnectionPermission.permission,
+                )
+                .where(
+                    InstagramBusinessConnectionPermission.internal_user_id
+                    == internal_user_id,
+                    InstagramBusinessConnectionPermission.business_connection_id.in_(
+                        connection_ids
+                    ),
+                    InstagramBusinessConnectionPermission.verified_granted_at.is_not(
+                        None
+                    ),
+                )
+                .order_by(InstagramBusinessConnectionPermission.permission)
+            ).all()
+            for connection_id, permission in permission_rows:
+                permissions_by_connection.setdefault(connection_id, []).append(
+                    permission
+                )
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Instagram connections could not be loaded.",
+        ) from None
+    response_model = InstagramConnectionsResponse(
+        connections=[
+            InstagramAccountConnectionResponse(
+                account_id=credential.instagram_user_id,
+                username=credential.instagram_username,
+                account_type=credential.account_type,
+                granted_permissions=(
+                    permissions_by_connection.get(business_connection.id, [])
+                    if business_connection is not None
+                    else credential.granted_permissions
+                ),
+                token_expires_at=(
+                    business_connection.token_expires_at
+                    if business_connection is not None
+                    else credential.token_expires_at
+                ),
+                business_connection_id=(
+                    business_connection.id
+                    if business_connection is not None
+                    else None
+                ),
+                token_expiry_kind=(
+                    business_connection.token_expiry_kind
+                    if business_connection is not None
+                    else None
+                ),
+            )
+            for credential, business_connection in rows
+        ]
+    )
+    return _instagram_connection_response(
+        response_model.model_dump(mode="json")
+    )
+
+
+@app.delete("/integrations/instagram/connections/{account_id}")
+def disconnect_instagram_account(
+    account_id: str,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    internal_user_id = _require_internal_user_id(current_user)
+    try:
+        credential = db.scalar(
+            select(InstagramAccountCredential).where(
+                InstagramAccountCredential.internal_user_id == internal_user_id,
+                InstagramAccountCredential.instagram_user_id == account_id,
+            )
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Instagram connection could not be disconnected.",
+        ) from None
+    if credential is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Instagram connection not found.",
+        )
+    try:
+        if credential.business_connection_id is not None:
+            disconnected = disconnect_instagram_business_account(
+                db,
+                internal_user_id,
+                account_id,
+            )
+        else:
+            disconnected = disconnect_instagram_account_credential(
+                db,
+                internal_user_id,
+                account_id,
+            )
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Instagram connection could not be disconnected.",
+        ) from None
+    except ValueError:
+        raise HTTPException(
+            status_code=404,
+            detail="Instagram connection not found.",
+        ) from None
+    if not disconnected:
+        raise HTTPException(
+            status_code=404,
+            detail="Instagram connection not found.",
+        )
+    _commit_or_raise(
+        db,
+        "Instagram connection could not be disconnected.",
+    )
+    return _instagram_connection_response({"disconnected": True})
+
+
+@app.delete(
+    "/integrations/instagram/business-connections/{business_connection_id}"
+)
+def disconnect_instagram_business(
+    business_connection_id: str,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    internal_user_id = _require_internal_user_id(current_user)
+    try:
+        disconnected = disconnect_instagram_business_connection(
+            db,
+            internal_user_id,
+            business_connection_id,
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Instagram business connection could not be disconnected.",
+        ) from None
+    except ValueError:
+        raise HTTPException(
+            status_code=404,
+            detail="Instagram business connection not found.",
+        ) from None
+    if not disconnected:
+        raise HTTPException(
+            status_code=404,
+            detail="Instagram business connection not found.",
+        )
+    _commit_or_raise(
+        db,
+        "Instagram business connection could not be disconnected.",
+    )
+    return _instagram_connection_response({"disconnected": True})
+
+
 @app.post("/posts/create")
 def create_post(
     post: PostCreate,
     db: Session = Depends(get_db),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    media_url = post.media_url or post.image_url
-    if not media_url:
+    provided_media_url = post.media_url or post.image_url
+    if not provided_media_url and post.media_asset_id is None:
         raise HTTPException(status_code=422, detail="A media URL is required.")
     internal_user_id = _require_internal_user_id(current_user)
+
+    media_asset = None
+    if post.media_asset_id is not None:
+        media_asset = (
+            db.query(MediaAsset)
+            .filter(MediaAsset.id == str(post.media_asset_id))
+            .first()
+        )
+        if media_asset is None or media_asset.owner_user_id != internal_user_id:
+            raise HTTPException(status_code=404, detail="Media asset not found.")
+        if media_asset.media_type != post.media_type:
+            raise HTTPException(
+                status_code=422,
+                detail="The media type does not match the selected media asset.",
+            )
+        try:
+            media_url = public_media_url(media_asset.storage_key)
+        except MediaStorageConfigurationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        except MediaUploadError:
+            raise HTTPException(
+                status_code=503,
+                detail="The media asset has an invalid storage key.",
+            ) from None
+        if provided_media_url is not None and provided_media_url != media_url:
+            raise HTTPException(
+                status_code=422,
+                detail="The media URL does not match the selected media asset.",
+            )
+    else:
+        media_url = provided_media_url
+        if media_url is None:
+            raise HTTPException(status_code=422, detail="A media URL is required.")
+        if is_managed_media_url(media_url):
+            raise HTTPException(
+                status_code=422,
+                detail="Managed media must be selected by media_asset_id.",
+            )
+
     if post.platform == "facebook" and post.facebook_page_id is None:
         raise HTTPException(
             status_code=422,
@@ -1316,6 +2068,7 @@ def create_post(
         user_id=current_user.user_id,
         owner_user_id=internal_user_id,
         facebook_page_id=post.facebook_page_id,
+        media_asset_id=str(media_asset.id) if media_asset is not None else None,
         user_name=current_user.user_name,
         created_at=now,
         instagram_status="pending" if post.platform == "instagram" else None,
@@ -1436,18 +2189,348 @@ def assign_facebook_page_target(
 def upload_media(
     file: UploadFile = File(...),
     media_type: str | None = Form(default=None),
+    db: Session = Depends(get_db),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    del current_user
+    internal_user_id = _require_internal_user_id(current_user)
+    saved_media = None
     try:
-        return {
-            "success": True,
-            **save_uploaded_media(file, media_type),
-        }
+        saved_media = save_uploaded_media(file, media_type)
     except MediaStorageConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     except MediaUploadError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    asset = MediaAsset(
+        id=str(uuid4()),
+        owner_user_id=internal_user_id,
+        storage_key=str(saved_media["filename"]),
+        media_type=str(saved_media["media_type"]),
+        mime_type=str(saved_media["mime_type"]),
+        file_size=int(saved_media["size_bytes"]),
+        sha256_hex=str(saved_media["sha256_hex"]),
+    )
+    try:
+        db.add(asset)
+        db.commit()
+    except SQLAlchemyError:
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            logger.exception("Could not roll back a failed media asset transaction.")
+        try:
+            delete_uploaded_media(str(saved_media["filename"]))
+        except MediaUploadError:
+            logger.exception("Could not remove media after asset persistence failed.")
+            raise HTTPException(
+                status_code=503,
+                detail="Media metadata could not be saved and uploaded-file cleanup failed.",
+            ) from None
+        raise HTTPException(
+            status_code=503,
+            detail="Media metadata could not be saved; the uploaded file was removed.",
+        ) from None
+
+    try:
+        db.refresh(asset)
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Media metadata was saved but could not be reloaded.",
+        ) from None
+
+    return {
+        "success": True,
+        **saved_media,
+        "media_url": (
+            _video_asset_preview_url(str(asset.id))
+            if asset.media_type in {"video", "reel"}
+            else saved_media["media_url"]
+        ),
+        "media_asset_id": str(asset.id),
+        "created_at": _utc_isoformat(asset.created_at),
+    }
+
+
+@app.get("/media/assets")
+def list_media_assets(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    internal_user_id = _require_internal_user_id(current_user)
+    query = db.query(MediaAsset).filter(
+        MediaAsset.owner_user_id == internal_user_id
+    )
+    total = query.count()
+    assets = (
+        query.order_by(MediaAsset.created_at.desc(), MediaAsset.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return {
+        "items": [_media_asset_response(asset) for asset in assets],
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+    }
+
+
+@app.get("/media/assets/{media_asset_id}")
+def get_media_asset(
+    media_asset_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    internal_user_id = _require_internal_user_id(current_user)
+    asset = db.query(MediaAsset).filter(
+        MediaAsset.id == str(media_asset_id),
+        MediaAsset.owner_user_id == internal_user_id,
+    ).first()
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Media asset not found.")
+    return _media_asset_response(asset)
+
+
+def _parse_single_byte_range(range_header: str, file_size: int) -> tuple[int, int]:
+    if not range_header.casefold().startswith("bytes=") or "," in range_header:
+        raise ValueError("Unsupported byte range.")
+    value = range_header[6:].strip()
+    if "-" not in value:
+        raise ValueError("Invalid byte range.")
+    start_text, end_text = value.split("-", 1)
+    if not start_text:
+        if not end_text.isdigit():
+            raise ValueError("Invalid suffix byte range.")
+        suffix_length = int(end_text)
+        if suffix_length < 1 or file_size < 1:
+            raise ValueError("Invalid suffix byte range.")
+        return max(0, file_size - suffix_length), file_size - 1
+    if not start_text.isdigit() or (end_text and not end_text.isdigit()):
+        raise ValueError("Invalid byte range.")
+    start = int(start_text)
+    end = int(end_text) if end_text else file_size - 1
+    if start >= file_size or end < start:
+        raise ValueError("Unsatisfiable byte range.")
+    return start, min(end, file_size - 1)
+
+
+def _iter_video_file_range(
+    snapshot: VerifiedVideoSnapshot,
+    start: int,
+    content_length: int,
+):
+    try:
+        snapshot.stream.seek(start)
+        remaining = content_length
+        while remaining:
+            chunk = snapshot.stream.read(min(64 * 1024, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+    finally:
+        snapshot.close()
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    def __init__(self, content, *, close_callback, **kwargs):
+        self._close_callback = close_callback
+        self._close_lock = threading.Lock()
+        self._closed = False
+        super().__init__(content, **kwargs)
+
+    def _close_content(self):
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._close_callback()
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._close_content()
+
+
+def _iter_public_image(media_file):
+    while True:
+        chunk = media_file.read(64 * 1024)
+        if not chunk:
+            break
+        yield chunk
+
+
+def _verified_video_http_response(
+    asset: MediaAsset,
+    request: Request,
+) -> Response:
+    try:
+        snapshot = open_verified_video_snapshot(asset)
+    except VideoSnapshotCapacityError:
+        raise HTTPException(
+            status_code=429,
+            detail="Video delivery is temporarily busy.",
+            headers={"Retry-After": "1"},
+        ) from None
+    except FacebookVideoDeliveryConfigurationError:
+        raise HTTPException(
+            status_code=503,
+            detail="Video media delivery is not available.",
+        ) from None
+    except FacebookVideoDeliveryFileError:
+        raise HTTPException(
+            status_code=404,
+            detail="Video media is unavailable.",
+        ) from None
+
+    handed_off = False
+    try:
+        file_size = asset.file_size
+        entity_tag = '"{}"'.format(asset.sha256_hex)
+        range_header = request.headers.get("range")
+        if (
+            range_header
+            and request.headers.get("if-range")
+            and request.headers["if-range"] != entity_tag
+        ):
+            range_header = None
+
+        status_code = 200
+        start = 0
+        end = file_size - 1
+        if range_header:
+            try:
+                start, end = _parse_single_byte_range(range_header, file_size)
+                status_code = 206
+            except ValueError:
+                return Response(
+                    status_code=416,
+                    headers={
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": "bytes */{}".format(file_size),
+                        "Content-Length": "0",
+                        "Cache-Control": "private, no-store",
+                        "Referrer-Policy": "no-referrer",
+                    },
+                )
+
+        content_length = end - start + 1
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(content_length),
+            "ETag": entity_tag,
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": 'inline; filename="video.mp4"',
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if status_code == 206:
+            headers["Content-Range"] = "bytes {}-{}/{}".format(
+                start,
+                end,
+                file_size,
+            )
+
+        if request.method == "HEAD":
+            return Response(
+                status_code=status_code,
+                media_type="video/mp4",
+                headers=headers,
+            )
+
+        response = _ClosingStreamingResponse(
+            _iter_video_file_range(snapshot, start, content_length),
+            status_code=status_code,
+            media_type="video/mp4",
+            headers=headers,
+            close_callback=snapshot.close,
+        )
+        handed_off = True
+        return response
+    finally:
+        if not handed_off:
+            snapshot.close()
+
+
+@app.api_route(
+    "/media/assets/{media_asset_id}/content",
+    methods=["HEAD"],
+)
+@app.api_route(
+    "/media/assets/{media_asset_id}/content",
+    methods=["GET"],
+)
+def preview_owned_video_asset(
+    media_asset_id: UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    internal_user_id = _require_internal_user_id(current_user)
+    try:
+        asset = db.scalar(
+            select(MediaAsset).where(
+                MediaAsset.id == str(media_asset_id),
+                MediaAsset.owner_user_id == internal_user_id,
+                MediaAsset.media_type.in_(("video", "reel")),
+                MediaAsset.mime_type == "video/mp4",
+            )
+        )
+    except SQLAlchemyError:
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            raise HTTPException(
+                status_code=503,
+                detail="Video media could not be loaded or rolled back.",
+            ) from None
+        raise HTTPException(
+            status_code=503,
+            detail="Video media could not be loaded.",
+        ) from None
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Video media not found.")
+    return _verified_video_http_response(asset, request)
+
+
+@app.api_route(
+    FACEBOOK_VIDEO_DELIVERY_PATH,
+    methods=["GET", "HEAD"],
+    include_in_schema=False,
+)
+def deliver_facebook_video_capability(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    capability = getattr(request.state, "facebook_video_capability", None)
+    if not capability:
+        raise HTTPException(status_code=404, detail="Video media not found.")
+    try:
+        asset = resolve_facebook_video_delivery_asset(db, capability)
+    except InvalidFacebookVideoCapability:
+        raise HTTPException(status_code=404, detail="Video media not found.") from None
+    except FacebookVideoDeliveryConfigurationError:
+        raise HTTPException(
+            status_code=503,
+            detail="Video media delivery is not configured.",
+        ) from None
+    except SQLAlchemyError:
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            raise HTTPException(
+                status_code=503,
+                detail="Video media could not be validated or rolled back.",
+            ) from None
+        raise HTTPException(
+            status_code=503,
+            detail="Video media could not be validated.",
+        ) from None
+    return _verified_video_http_response(asset, request)
 
 
 def _list_user_posts(
@@ -2464,9 +3547,338 @@ def publish_facebook_post(
     }
 
 
+@app.post(
+    "/posts/{post_id}/publish/facebook/video",
+    status_code=202,
+)
+def queue_facebook_video_post(
+    post_id: int,
+    db: Session = Depends(get_db),
+    x_facebook_publish_key: str = Header(
+        ...,
+        description="Separate Facebook publishing key configured for the project.",
+    ),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        expected_key = get_facebook_publish_api_key()
+    except FacebookConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    if not hmac.compare_digest(
+        expected_key.encode("utf-8"),
+        x_facebook_publish_key.encode("utf-8"),
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Valid Facebook publishing authorization is required.",
+        )
+
+    internal_user_id = _require_internal_user_id(current_user)
+    post = db.get(Post, post_id)
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    _require_post_owner(post, current_user)
+
+    try:
+        existing_job = db.scalar(
+            select(FacebookVideoJob)
+            .where(FacebookVideoJob.post_id == post_id)
+            .execution_options(populate_existing=True)
+        )
+    except SQLAlchemyError:
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            raise HTTPException(
+                status_code=503,
+                detail="Facebook video job state could not be inspected.",
+            ) from None
+        raise HTTPException(
+            status_code=503,
+            detail="Facebook video job state could not be inspected.",
+        ) from None
+
+    if existing_job is not None:
+        if existing_job.state in {"queued", "processing"}:
+            return _facebook_video_job_response(existing_job, post)
+        raise HTTPException(
+            status_code=409,
+            detail="A terminal Facebook video job already exists and cannot be reopened.",
+        )
+
+    if (post.platform or "").casefold() != "facebook":
+        raise HTTPException(
+            status_code=409,
+            detail="This post is not configured for Facebook.",
+        )
+    if post.media_type != "video" or post.media_asset_id is None:
+        raise HTTPException(
+            status_code=409,
+            detail="A registered Facebook video asset is required.",
+        )
+    if not post.facebook_page_id:
+        raise HTTPException(
+            status_code=409,
+            detail="An owner-specific Facebook Page target is required.",
+        )
+    if (
+        post.status != "pending"
+        or post.facebook_video_id is not None
+        or post.facebook_publish_started_at is not None
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="This post is not pending or has already been submitted.",
+        )
+
+    try:
+        media_asset = db.scalar(
+            select(MediaAsset).where(
+                MediaAsset.id == str(post.media_asset_id),
+                MediaAsset.owner_user_id == internal_user_id,
+            )
+        )
+    except SQLAlchemyError:
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            raise HTTPException(
+                status_code=503,
+                detail="The registered video asset could not be validated.",
+            ) from None
+        raise HTTPException(
+            status_code=503,
+            detail="The registered video asset could not be validated.",
+        ) from None
+
+    if media_asset is None:
+        raise HTTPException(status_code=404, detail="Media asset not found.")
+    if media_asset.media_type != "video" or media_asset.mime_type != "video/mp4":
+        raise HTTPException(
+            status_code=409,
+            detail="The registered media asset is not a supported video.",
+        )
+
+    validate_facebook_page_target(
+        db,
+        internal_user_id,
+        post.facebook_page_id,
+    )
+    try:
+        page_id, _access_token = _get_facebook_credentials_for_post(db, post)
+    except FacebookConfigurationError:
+        raise HTTPException(
+            status_code=503,
+            detail="The owner-specific Facebook Page credentials are unavailable.",
+        ) from None
+    if page_id != post.facebook_page_id:
+        raise HTTPException(
+            status_code=409,
+            detail="The post's Facebook Page connection does not match its owner.",
+        )
+
+    job = FacebookVideoJob(
+        post_id=post.id,
+        owner_user_id=internal_user_id,
+        facebook_page_id=post.facebook_page_id,
+        media_asset_id=str(media_asset.id),
+        platform="facebook",
+        media_type="video",
+        state="queued",
+        phase="preflight",
+    )
+    db.add(job)
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            raise HTTPException(
+                status_code=503,
+                detail="The Facebook video job could not be queued; inspect its state.",
+            ) from None
+
+        try:
+            existing_job = db.scalar(
+                select(FacebookVideoJob)
+                .where(FacebookVideoJob.post_id == post_id)
+                .execution_options(populate_existing=True)
+            )
+        except SQLAlchemyError:
+            try:
+                db.rollback()
+            except SQLAlchemyError:
+                raise HTTPException(
+                    status_code=503,
+                    detail="The Facebook video job could not be queued or inspected.",
+                ) from None
+            raise HTTPException(
+                status_code=503,
+                detail="The Facebook video job could not be queued or inspected.",
+            ) from None
+
+        if existing_job is not None and existing_job.state in {"queued", "processing"}:
+            return _facebook_video_job_response(existing_job, post)
+        if existing_job is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="A terminal Facebook video job already exists and cannot be reopened.",
+            )
+        raise HTTPException(
+            status_code=503,
+            detail="The Facebook video job could not be queued; inspect its state.",
+        ) from None
+
+    return _facebook_video_job_response(job, post)
+
+
+@app.get("/posts/{post_id}/publish/facebook/video")
+def get_facebook_video_job_status(
+    post_id: int,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    post = db.get(Post, post_id)
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    _require_post_owner(post, current_user)
+
+    try:
+        job = db.scalar(
+            select(FacebookVideoJob)
+            .where(
+                FacebookVideoJob.post_id == post_id,
+                FacebookVideoJob.owner_user_id == current_user.internal_user_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+    except SQLAlchemyError:
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            raise HTTPException(
+                status_code=503,
+                detail="Facebook video job status could not be loaded.",
+            ) from None
+        raise HTTPException(
+            status_code=503,
+            detail="Facebook video job status could not be loaded.",
+        ) from None
+
+    if job is None:
+        raise HTTPException(status_code=404, detail="Facebook video job not found.")
+    return _facebook_video_job_response(job, post)
+
+
+class PublicMediaStaticFiles(StaticFiles):
+    async def get_response(self, path: str, _scope):
+        if re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._ -]{0,250}\.(?:jpg|png)",
+            path,
+            flags=re.IGNORECASE | re.ASCII,
+        ) is None:
+            return self._not_found()
+
+        media_file = None
+        file_descriptor = None
+        handed_off = False
+        try:
+            storage_root = Path(self.directory).resolve(strict=True)
+            media_path = storage_root / path
+            initial_stat = media_path.lstat()
+            if stat.S_ISLNK(initial_stat.st_mode) or not stat.S_ISREG(
+                initial_stat.st_mode
+            ):
+                return self._not_found()
+
+            open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            open_flags |= getattr(os, "O_NOFOLLOW", 0)
+            file_descriptor = os.open(str(media_path), open_flags)
+            opened_stat = os.fstat(file_descriptor)
+            path_stat = media_path.lstat()
+            if (
+                stat.S_ISLNK(path_stat.st_mode)
+                or not stat.S_ISREG(opened_stat.st_mode)
+                or not _same_file_identity(initial_stat, opened_stat)
+                or not _same_file_identity(opened_stat, path_stat)
+                or opened_stat.st_size < 1
+                or opened_stat.st_size > MAX_IMAGE_BYTES
+            ):
+                return self._not_found()
+
+            media_file = os.fdopen(file_descriptor, "rb")
+            file_descriptor = None
+            try:
+                media_type, extension, mime_type = _media_type_from_signature(
+                    media_file.read(12)
+                )
+            except MediaUploadError:
+                return self._not_found()
+            if (
+                media_type != "image"
+                or Path(path).suffix.casefold() != extension
+            ):
+                return self._not_found()
+
+            final_stat = os.fstat(media_file.fileno())
+            final_path_stat = media_path.lstat()
+            if (
+                stat.S_ISLNK(final_path_stat.st_mode)
+                or not _same_file_identity(opened_stat, final_stat)
+                or not _same_file_identity(final_stat, final_path_stat)
+                or final_stat.st_size != opened_stat.st_size
+                or final_stat.st_mtime_ns != opened_stat.st_mtime_ns
+                or final_stat.st_ctime_ns != opened_stat.st_ctime_ns
+            ):
+                return self._not_found()
+
+            media_file.seek(0)
+            headers = {
+                "Content-Length": str(opened_stat.st_size),
+                "X-Content-Type-Options": "nosniff",
+            }
+            if _scope.get("method") == "HEAD":
+                return Response(
+                    status_code=200,
+                    media_type=mime_type,
+                    headers=headers,
+                )
+            response = _ClosingStreamingResponse(
+                _iter_public_image(media_file),
+                status_code=200,
+                media_type=mime_type,
+                headers=headers,
+                close_callback=media_file.close,
+            )
+            handed_off = True
+            return response
+        except (OSError, ValueError):
+            return self._not_found()
+        finally:
+            if file_descriptor is not None:
+                os.close(file_descriptor)
+            if media_file is not None and not handed_off:
+                media_file.close()
+
+    @staticmethod
+    def _not_found() -> Response:
+        return Response(
+            status_code=404,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+
+def _same_file_identity(left: os.stat_result, right: os.stat_result) -> bool:
+    return left.st_dev == right.st_dev and left.st_ino == right.st_ino
+
+
 app.mount(
     "/media",
-    StaticFiles(directory=str(get_media_storage_dir()), check_dir=False),
+    PublicMediaStaticFiles(directory=str(get_media_storage_dir()), check_dir=False),
     name="uploaded-media",
 )
 
