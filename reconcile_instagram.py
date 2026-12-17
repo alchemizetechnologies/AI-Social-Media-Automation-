@@ -7,7 +7,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from instagram_publishing import (
     InstagramConfigurationError,
     InstagramPublishingError,
-    get_instagram_credentials,
     get_instagram_graph_api_version,
     get_instagram_reconciliation_api_key,
 )
@@ -62,7 +61,6 @@ def main() -> int:
             return 2
 
     try:
-        access_token, instagram_user_id = get_instagram_credentials()
         graph_api_version = get_instagram_graph_api_version()
     except InstagramConfigurationError as exc:
         print(str(exc))
@@ -76,14 +74,15 @@ def main() -> int:
                 db,
                 args.post_id,
                 args.owner_user_id,
-                access_token,
-                instagram_user_id,
                 graph_api_version,
                 confirmed_media_id=args.media_id,
                 operator_confirmed=operator_confirmed,
             )
-    except (InstagramReconciliationError, InstagramPublishingError) as exc:
+    except InstagramReconciliationError as exc:
         print(str(exc))
+        return 1
+    except InstagramPublishingError:
+        print("Instagram media verification failed. No publish request was made.")
         return 1
     except SQLAlchemyError:
         print(

@@ -339,10 +339,9 @@ def create_video_container(
     form = {
         "video_url": video_url,
         "caption": caption,
-        "media_type": "REELS" if media_type == "reel" else "VIDEO",
+        "media_type": "REELS",
+        "share_to_feed": "true" if media_type == "video" else "false",
     }
-    if media_type == "reel":
-        form["share_to_feed"] = "true"
     result = _graph_request(
         "POST",
         "/{}/media".format(user_id),
@@ -357,6 +356,30 @@ def create_video_container(
             "Instagram did not return a video media container ID."
         )
     return container_id
+
+
+def get_video_container_status(access_token: str, container_id: str, version: str) -> str:
+    result = _graph_request(
+        "GET", "/" + quote(container_id, safe=""), access_token, version,
+        params={"fields": "id,status_code"}, operation="container_status",
+    )
+    if result.get("id") != container_id:
+        raise InstagramPublishingError("Unexpected Instagram video container.")
+    return result.get("status_code")
+
+
+def verify_saved_container_owner(
+    access_token: str, container_id: str, account_id: str, graph_api_version: str
+) -> None:
+    # A business token can access several accounts. Read access alone is
+    # insufficient evidence that this particular container belongs to one.
+    result = _graph_request(
+        "GET", "/{}".format(quote(container_id, safe="")), access_token,
+        graph_api_version, params={"fields": "id,owner"}, operation="container_status",
+    )
+    owner = result.get("owner")
+    if result.get("id") != container_id or not isinstance(owner, dict) or owner.get("id") != account_id:
+        raise InstagramPublishingError("Saved Instagram container ownership could not be verified.")
 
 
 def wait_for_container(
@@ -446,10 +469,25 @@ def get_media_permalink(
     return permalink
 
 
+def get_reconciliation_media(
+    access_token: str, media_id: str, graph_api_version: str, *, reel: bool = False
+) -> dict:
+    return _graph_request(
+        "GET",
+        "/{}".format(quote(media_id, safe="")),
+        access_token,
+        graph_api_version,
+        params={"fields": "id,owner,media_type,timestamp,permalink" + (",media_product_type" if reel else "")},
+        operation="reconciliation",
+    )
+
+
 def get_account_media(
     access_token: str,
     instagram_user_id: str,
     graph_api_version: str,
+    *,
+    reel: bool = False,
 ) -> list[dict]:
     user_id = quote(instagram_user_id, safe="")
     result = _graph_request(
@@ -458,7 +496,7 @@ def get_account_media(
         access_token,
         graph_api_version,
         params={
-            "fields": "id,caption,timestamp,permalink",
+            "fields": "id,owner,media_type,caption,timestamp,permalink" + (",media_product_type" if reel else ""),
             "limit": "100",
         },
         operation="reconciliation",

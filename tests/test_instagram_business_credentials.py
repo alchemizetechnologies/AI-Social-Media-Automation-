@@ -4,10 +4,12 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from sqlalchemy import create_engine, event, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 import instagram_credentials
+import main
 from database import Base
 from instagram_business_credentials import (
     InstagramBusinessAccount,
@@ -16,6 +18,7 @@ from instagram_business_credentials import (
     disconnect_instagram_business_account,
     disconnect_instagram_business_connection,
     get_instagram_business_connection_token,
+    get_instagram_publishing_token,
     replace_instagram_business_connection_token,
     revoke_instagram_business_connection,
     store_instagram_business_connection,
@@ -103,6 +106,103 @@ class InstagramBusinessCredentialTests(unittest.TestCase):
             ),
             now=self.now,
         )
+
+    def test_publishing_resolves_only_explicit_owner_and_account(self):
+        with self.session_factory() as db, patch("instagram_publishing.get_instagram_credentials") as shared:
+            owner, other = self._add_users(db, 2)
+            for user, account in ((owner, "101"), (owner, "102"), (other, "103")):
+                self._store(db, user, account, [InstagramBusinessAccount(account)], token=account)
+            self.assertEqual(main._get_instagram_credentials_for_owner(db, owner, "102"),
+                             ("102", "102"))
+            for user, account in ((owner, "103"), (other, "101"), (owner, "999"),
+                                  (owner, None), ("", "101"), (" " + owner, "101"),
+                                  (owner, 101), (owner, "101 "), (owner, "a")):
+                with self.assertRaises(main.InstagramConfigurationError):
+                    main._get_instagram_credentials_for_owner(db, user, account)
+            shared.assert_not_called()
+
+    def test_publishing_cannot_pool_requested_or_cross_connection_permissions(self):
+        with self.session_factory() as db:
+            owner, other = self._add_users(db, 2)
+            self._store(db, owner, "1", [InstagramBusinessAccount("101")],
+                        granted=("instagram_basic",))
+            self._store(db, owner, "2", [InstagramBusinessAccount("102")],
+                        granted=("instagram_content_publish",))
+            self._store(db, other, "1", [InstagramBusinessAccount("101")])
+            with patch("instagram_business_credentials.decrypt_instagram_business_connection_token") as decrypt:
+                for account in ("101", "102"):
+                    self.assertIsNone(get_instagram_publishing_token(db, owner, account))
+                decrypt.assert_not_called()
+
+    def test_publishing_expiry_boundary_and_disconnect(self):
+        with self.session_factory() as db:
+            owner, = self._add_users(db)
+            expiry = self.now + timedelta(minutes=1)
+            connection = self._store(db, owner, "1", [InstagramBusinessAccount("101")],
+                                     expiry_kind="finite", expires_at=expiry)
+            self.assertTrue(get_instagram_publishing_token(db, owner, "101", self.now))
+            self.assertIsNone(get_instagram_publishing_token(db, owner, "101", expiry))
+            disconnect_instagram_business_connection(db, owner, connection.id, self.now)
+            self.assertIsNone(get_instagram_publishing_token(db, owner, "101", self.now))
+
+    def test_publishing_rejects_inactive_revoked_and_legacy_accounts(self):
+        with self.session_factory() as db:
+            owner, = self._add_users(db)
+            connection = self._store(db, owner, "1", [InstagramBusinessAccount("101")])
+            account = db.scalar(select(InstagramAccountCredential))
+            account.is_active = False
+            db.flush()
+            self.assertIsNone(get_instagram_publishing_token(db, owner, "101"))
+            account.is_active = True
+            db.flush()
+            revoke_instagram_business_connection(db, owner, connection.id, self.now)
+            self.assertIsNone(get_instagram_publishing_token(db, owner, "101"))
+            account.business_connection_id = None
+            account.encrypted_access_token = b"legacy"
+            db.flush()
+            self.assertIsNone(get_instagram_publishing_token(db, owner, "101"))
+
+    def test_publishing_uses_fresh_version_even_with_cached_connection(self):
+        with self.session_factory() as db:
+            owner, = self._add_users(db)
+            connection = self._store(db, owner, "1", [InstagramBusinessAccount("101")])
+            db.flush()
+            # Simulate a rotation outside the ORM identity map.
+            table = InstagramBusinessConnection.__table__
+            ciphertext, _ = instagram_credentials.encrypt_instagram_business_connection_token(
+                "rotated", owner, connection.id
+            )
+            db.execute(table.update().where(table.c.id == connection.id).values(
+                encrypted_system_user_token=ciphertext, token_version=2
+            ))
+            self.assertEqual(connection.token_version, 1)
+            self.assertEqual(get_instagram_publishing_token(db, owner, "101"), "rotated")
+            db.execute(InstagramBusinessConnectionPermission.__table__.delete())
+            self.assertIsNone(get_instagram_publishing_token(db, owner, "101"))
+
+    def test_publishing_locks_token_and_grants_in_one_postgresql_statement(self):
+        with self.session_factory() as db:
+            owner, = self._add_users(db)
+            self._store(db, owner, "1", [InstagramBusinessAccount("101")])
+            db.flush()
+            with patch.object(db, "execute", wraps=db.execute) as execute:
+                self.assertTrue(get_instagram_publishing_token(db, owner, "101"))
+            execute.assert_called_once()
+            query = execute.call_args.args[0]
+            sql = str(query.compile(dialect=postgresql.dialect()))
+            self.assertIn("FOR SHARE", sql)
+            self.assertIn("token_version", sql)
+            self.assertEqual(sql.count("verified_granted_at IS NOT NULL"), 2)
+
+    def test_publishing_decryption_failure_is_sanitized(self):
+        with self.session_factory() as db:
+            owner, = self._add_users(db)
+            connection = self._store(db, owner, "1", [InstagramBusinessAccount("101")])
+            connection.encrypted_system_user_token = b"corrupt"
+            db.flush()
+            with self.assertRaises(main.InstagramConfigurationError) as error:
+                main._get_instagram_credentials_for_owner(db, owner, "101")
+            self.assertEqual(str(error.exception), "Instagram publishing credentials are unavailable.")
 
     def test_multiple_users_portfolios_and_accounts_share_one_token_per_connection(self):
         with self.session_factory() as db:

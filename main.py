@@ -35,6 +35,7 @@ from sqlalchemy.orm import Session
 
 from authentication import AuthenticatedUser, get_current_user
 from database import SessionLocal
+import instagram_video as ig_video
 from facebook_credentials import (
     FacebookCredentialError,
     disconnect_facebook_page_credential,
@@ -73,6 +74,8 @@ from instagram_business_credentials import (
     InstagramBusinessCredentialError,
     disconnect_instagram_business_account,
     disconnect_instagram_business_connection,
+    get_instagram_publishing_token,
+    instagram_publishing_binding,
     store_instagram_business_connection,
 )
 from facebook_video_delivery import (
@@ -130,13 +133,13 @@ from instagram_publishing import (
     InstagramPublishingError,
     InstagramTransportError,
     create_image_container,
-    get_instagram_credentials,
     get_instagram_graph_api_version,
     get_instagram_publish_api_key,
     get_media_permalink,
     publish_container,
     validate_public_image_url,
     validate_public_video_url,
+    verify_saved_container_owner,
     wait_for_container,
 )
 from instagram_oauth import (
@@ -408,6 +411,7 @@ def _post_response(post: Post) -> dict[str, object]:
         "facebook_post_id": post.facebook_post_id,
         "facebook_permalink": post.facebook_permalink,
         "facebook_page_id": post.facebook_page_id,
+        "instagram_account_id": post.instagram_account_id,
         "instagram_status": post.instagram_status,
         "facebook_status": post.facebook_status,
         "image_url": media_url,
@@ -473,6 +477,49 @@ def _require_internal_user_id(user: AuthenticatedUser) -> str:
             detail="An internally resolved identity is required.",
         )
     return user.internal_user_id
+
+
+def validate_instagram_account_target(
+    db: Session,
+    internal_user_id: str,
+    account_id: str,
+) -> None:
+    account = InstagramAccountCredential
+    connection = InstagramBusinessConnection
+    try:
+        # Lock both rows through post creation without loading credential material.
+        target = db.execute(
+            select(account.is_active, connection.connection_status)
+            .join_from(
+                account,
+                connection,
+                (connection.id == account.business_connection_id)
+                & (connection.internal_user_id == account.internal_user_id),
+            )
+            .where(
+                account.internal_user_id == internal_user_id,
+                account.instagram_user_id == account_id,
+            )
+            .with_for_update()
+        ).one_or_none()
+    except SQLAlchemyError:
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            raise HTTPException(
+                status_code=503,
+                detail="Instagram connection validation failed; inspect database state.",
+            ) from None
+        raise HTTPException(
+            status_code=503, detail="Instagram connection could not be validated."
+        ) from None
+
+    if target is None:
+        raise HTTPException(status_code=404, detail="Instagram connection not found.")
+    if not target.is_active or target.connection_status != "active":
+        raise HTTPException(
+            status_code=409, detail="Instagram connection is inactive or unavailable."
+        )
 
 
 def validate_facebook_page_target(
@@ -619,10 +666,19 @@ def _active_facebook_page_connection_exists(
 def _get_instagram_credentials_for_owner(
     db: Session,
     internal_user_id: str,
+    instagram_account_id: str,
 ) -> tuple[str, str]:
-    del db, internal_user_id
+    if instagram_account_id is not None:
+        try:
+            token = get_instagram_publishing_token(db, internal_user_id, instagram_account_id)
+        except (SQLAlchemyError, InstagramCredentialError, InstagramBusinessCredentialError):
+            raise InstagramConfigurationError(
+                "Instagram publishing credentials are unavailable."
+            ) from None
+        if token:
+            return token, instagram_account_id
     raise InstagramConfigurationError(
-        "Instagram publishing is disabled until owner-specific account connections are implemented."
+        "Instagram publishing credentials are unavailable."
     )
 
 
@@ -2043,6 +2099,8 @@ def create_post(
             internal_user_id,
             post.facebook_page_id,
         )
+    if post.instagram_account_id is not None:
+        validate_instagram_account_target(db, internal_user_id, post.instagram_account_id)
 
     try:
         if post.media_type == "image":
@@ -2068,6 +2126,7 @@ def create_post(
         user_id=current_user.user_id,
         owner_user_id=internal_user_id,
         facebook_page_id=post.facebook_page_id,
+        instagram_account_id=post.instagram_account_id,
         media_asset_id=str(media_asset.id) if media_asset is not None else None,
         user_name=current_user.user_name,
         created_at=now,
@@ -2602,6 +2661,58 @@ def get_post_by_id(
     return _post_response(post)
 
 
+@app.api_route(ig_video.DELIVERY_PATH, methods=["GET", "HEAD"], include_in_schema=False)
+def deliver_instagram_video(request: Request, db: Session = Depends(get_db)):
+    caps = request.query_params.getlist("cap")
+    try:
+        asset = ig_video.delivery_asset(db, caps[0] if len(caps) == 1 else None)
+    except ig_video.VideoError:
+        raise HTTPException(status_code=404, detail="Video media not found.") from None
+    except SQLAlchemyError:
+        raise HTTPException(status_code=503, detail="Video delivery unavailable.") from None
+    return _verified_video_http_response(asset, request)
+
+
+@app.post("/posts/{post_id}/publish/instagram/video", status_code=202)
+def queue_instagram_video(
+    post_id: int,
+    x_instagram_publish_key: str = Header(...),
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    owner = _require_internal_user_id(current_user)
+    try:
+        expected = get_instagram_publish_api_key()
+        if not hmac.compare_digest(expected.encode(), x_instagram_publish_key.encode()):
+            raise HTTPException(status_code=401, detail="Valid Instagram publishing authorization is required.")
+        get_instagram_graph_api_version()
+        job = ig_video.enqueue(db, owner, post_id)
+        result = ig_video.status(job, db.get(Post, post_id))
+        db.commit()
+        return result
+    except InstagramConfigurationError:
+        raise HTTPException(status_code=503, detail="Instagram publishing is not configured.") from None
+    except ig_video.VideoError as exc:
+        db.rollback()
+        raise HTTPException(status_code=404 if str(exc) == "post_not_found" else 409, detail=str(exc)) from None
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Check Instagram video status before retrying.") from None
+
+
+@app.get("/posts/{post_id}/publish/instagram/video")
+def instagram_video_status(
+    post_id: int, db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    owner = _require_internal_user_id(current_user)
+    job = db.scalar(select(ig_video.Job).filter_by(post_id=post_id, owner_user_id=owner))
+    try:
+        return ig_video.status(job, db.get(Post, post_id) if job else None)
+    except ig_video.VideoError:
+        raise HTTPException(status_code=404, detail="Instagram video job not found.") from None
+
+
 @app.post("/posts/{post_id}/publish/instagram")
 def publish_instagram_post(
     post_id: int,
@@ -2634,10 +2745,20 @@ def publish_instagram_post(
             status_code=409,
             detail="This post is not configured for Instagram.",
         )
+    if post.media_type in ("video", "reel"):
+        raise HTTPException(
+            status_code=501,
+            detail="Use POST /posts/{post_id}/publish/instagram/video for Instagram videos and Reels.",
+        )
     _require_image_publishing_supported(post)
+    internal_user_id = _require_internal_user_id(current_user)
+    account_id = post.instagram_account_id
+    if not account_id:
+        raise HTTPException(status_code=409, detail="No Instagram account selected for this post.")
     resume_container = (
         post.status == "failed"
-        and post.instagram_container_id is not None
+        and post.instagram_status in (None, "failed")
+        and bool(post.instagram_container_id)
         and post.instagram_media_id is None
         and post.instagram_publish_started_at is None
         and post.facebook_post_id is None
@@ -2645,6 +2766,7 @@ def publish_instagram_post(
     )
     if not resume_container and (
         post.status != "pending"
+        or post.instagram_status not in (None, "pending")
         or post.instagram_container_id is not None
         or post.instagram_media_id is not None
         or post.instagram_publish_started_at is not None
@@ -2656,9 +2778,11 @@ def publish_instagram_post(
 
     try:
         access_token, instagram_user_id = _get_instagram_credentials_for_owner(
-            db,
-            _require_internal_user_id(current_user),
+            db, internal_user_id, account_id,
         )
+        binding = instagram_publishing_binding(db, internal_user_id, account_id)
+        if not binding or instagram_user_id != account_id:
+            raise InstagramConfigurationError("Instagram publishing credentials are unavailable.")
         graph_api_version = get_instagram_graph_api_version()
         media_url = _required_media_url(post)
         validate_public_image_url(media_url)
@@ -2667,25 +2791,40 @@ def publish_instagram_post(
     except InstagramInputError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
+    container_id = post.instagram_container_id
+    caption = post.caption or ""
     container_claim = (
         Post.instagram_container_id == post.instagram_container_id
         if resume_container
         else Post.instagram_container_id.is_(None)
     )
+    target_scope = (
+        Post.id == post_id,
+        Post.platform == post.platform,
+        Post.owner_user_id == internal_user_id,
+        Post.instagram_account_id == account_id,
+        Post.media_type == "image",
+    )
+    publish_scope = (
+        *target_scope,
+        Post.instagram_media_id.is_(None),
+        Post.instagram_publish_started_at.is_(None),
+    )
     claim = (
         update(Post)
         .where(
-            Post.id == post_id,
-            Post.platform == post.platform,
-            Post.owner_user_id == _require_internal_user_id(current_user),
-            Post.media_type == "image",
+            *publish_scope,
             Post.status == post.status,
+            Post.instagram_status == post.instagram_status,
             container_claim,
-            Post.instagram_media_id.is_(None),
-            Post.instagram_publish_started_at.is_(None),
         )
         .values(status="publishing", instagram_status="publishing")
     )
+    if resume_container:
+        claim = claim.where(
+            Post.facebook_post_id.is_(None),
+            Post.facebook_publish_started_at.is_(None),
+        )
     try:
         claimed = db.execute(claim).rowcount
     except SQLAlchemyError:
@@ -2711,25 +2850,14 @@ def publish_instagram_post(
         "Could not persist the publish claim. No Instagram request was made; "
         "inspect the post state before retrying.",
     )
-    try:
-        db.refresh(post)
-    except SQLAlchemyError:
-        raise HTTPException(
-            status_code=503,
-            detail="The publish claim is saved, but the post could not be reloaded. "
-            "Do not retry; inspect the post state.",
-        ) from None
-
-    container_id = post.instagram_container_id
-    if container_id is not None:
-        logger.info("Resuming saved Instagram container for post_id=%s.", post.id)
-    else:
+    # Reading expired ORM attributes here would reopen the transaction.
+    if container_id is None:
         try:
             container_id = create_image_container(
                 access_token,
                 instagram_user_id,
                 media_url,
-                post.caption or "",
+                caption,
                 graph_api_version,
             )
         except InstagramPublishingError as exc:
@@ -2748,7 +2876,15 @@ def publish_instagram_post(
             )
             raise HTTPException(status_code=502, detail=detail) from None
 
-        post.instagram_container_id = container_id
+        saved = db.execute(
+            update(Post).where(
+                *publish_scope, Post.status == "publishing",
+                Post.instagram_container_id.is_(None),
+            ).values(instagram_container_id=container_id)
+        ).rowcount
+        if saved != 1:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Instagram publish claim changed.")
         _commit_or_raise(
             db,
             "A media container was created but could not be saved. "
@@ -2756,6 +2892,8 @@ def publish_instagram_post(
         )
 
     try:
+        if resume_container:
+            verify_saved_container_owner(access_token, container_id, account_id, graph_api_version)
         wait_for_container(access_token, container_id, graph_api_version)
     except InstagramPublishingError as exc:
         published_elsewhere = (
@@ -2783,7 +2921,42 @@ def publish_instagram_post(
             detail=detail,
         ) from None
 
-    post.instagram_publish_started_at = datetime.now(timezone.utc)
+    # Polling can outlast a grant or token. Recheck before recording the
+    # irreversible attempt. Never switch credentials mid-attempt.
+    attempt = update(Post).where(
+        *publish_scope,
+        Post.status == "publishing",
+        Post.instagram_status == "publishing",
+        Post.instagram_container_id == container_id,
+    )
+    def verify_attempt_credentials() -> None:
+        current_token, current_account = _get_instagram_credentials_for_owner(
+            db, internal_user_id, account_id,
+        )
+        if (
+            current_account != account_id
+            or current_token != access_token
+            or instagram_publishing_binding(db, internal_user_id, account_id) != binding
+        ):
+            raise InstagramConfigurationError("Instagram publishing credentials changed.")
+
+    try:
+        try:
+            verify_attempt_credentials()
+        except InstagramConfigurationError as exc:
+            db.rollback()
+            # No publish request was sent. Preserve the container for a safe retry.
+            db.execute(attempt.values(status="failed", instagram_status="failed"))
+            _commit_or_raise(db, "Could not save the interrupted Instagram attempt.")
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        started_at = datetime.now(timezone.utc)
+        recorded = db.execute(attempt.values(instagram_publish_started_at=started_at)).rowcount
+        if recorded != 1:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Instagram publish claim changed.")
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Could not record Instagram attempt.") from None
     _commit_or_raise(
         db,
         "The publish attempt could not be recorded and no publish request was made. "
@@ -2870,22 +3043,46 @@ def publish_instagram_post(
             },
         ) from None
 
-    post.instagram_media_id = media_id
-    post.status = "published"
-    post.instagram_status = "published"
-    post.published_at = datetime.now(timezone.utc)
-    _commit_or_raise(
-        db,
-        {
-            "message": "Instagram returned a successful publish result, but PostgreSQL "
-            "could not save it. Do not retry; operator reconciliation is required.",
-            "status": "reconciliation_required",
-            "retry_publish": False,
-            "instagram_media_id": media_id,
-        },
+    # The request may have succeeded after a local change. Leave the durable
+    # attempt blocked for operator review instead of attaching it to a new target.
+    result_scope = (
+        *target_scope,
+        Post.instagram_container_id == container_id,
+        Post.instagram_publish_started_at == started_at,
     )
+    recovery_detail = {
+        "message": "Instagram returned a successful publish result that could not be "
+        "safely recorded. Do not retry; operator reconciliation is required.",
+        "status": "reconciliation_required",
+        "retry_publish": False,
+        "instagram_media_id": media_id,
+    }
+    try:
+        verify_attempt_credentials()
+        saved = db.execute(
+            update(Post).where(
+                *result_scope,
+                Post.status == "publishing",
+                Post.instagram_status == "publishing",
+                Post.instagram_media_id.is_(None),
+            ).values(
+                instagram_media_id=media_id, status="published",
+                instagram_status="published", published_at=datetime.now(timezone.utc),
+            )
+        ).rowcount
+    except (InstagramConfigurationError, SQLAlchemyError):
+        db.rollback()
+        raise HTTPException(status_code=503, detail=recovery_detail) from None
+    if saved != 1:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=recovery_detail)
+    _commit_or_raise(db, recovery_detail)
 
     facebook_result = _cross_post_to_facebook(db, post)
+    # The cross-post helper may have opened a read transaction even when
+    # there was no Facebook target. Its writes are committed by the helper.
+    if db.in_transaction():
+        db.rollback()
 
     try:
         permalink = get_media_permalink(
@@ -2904,7 +3101,22 @@ def publish_instagram_post(
             detail.update(_graph_error_detail(exc))
         raise HTTPException(status_code=502, detail=detail) from None
 
-    post.instagram_permalink = permalink
+    try:
+        verify_attempt_credentials()
+        saved = db.execute(
+            update(Post).where(
+                *result_scope, Post.instagram_media_id == media_id,
+                Post.instagram_permalink.is_(None),
+            ).values(instagram_permalink=permalink)
+        ).rowcount
+    except (InstagramConfigurationError, SQLAlchemyError):
+        saved = 0
+    if saved != 1:
+        db.rollback()
+        raise HTTPException(status_code=503, detail={
+            "message": "Published post changed. Use operator-only permalink recovery.",
+            "published": True, "permalink_recovery_only": True, "retry_publish": False,
+        })
     _commit_or_raise(
         db,
         {

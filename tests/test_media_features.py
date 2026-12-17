@@ -993,7 +993,7 @@ class VideoPublishingTests(unittest.TestCase):
         return post
 
     def test_instagram_video_container_uses_video_or_reels_parameters(self):
-        for requested_type, graph_type in (("video", "VIDEO"), ("reel", "REELS")):
+        for requested_type, feed in (("video", "true"), ("reel", "false")):
             with patch(
                 "instagram_publishing.urlopen",
                 return_value=FakeResponse({"id": "container-id"}),
@@ -1010,11 +1010,10 @@ class VideoPublishingTests(unittest.TestCase):
             request = urlopen_mock.call_args.args[0]
             body = parse_qs(request.data.decode("utf-8"))
             self.assertEqual(container_id, "container-id")
-            self.assertEqual(body["media_type"], [graph_type])
+            self.assertEqual(body["media_type"], ["REELS"])
             self.assertEqual(body["video_url"], ["https://cdn.example.com/video.mp4"])
             self.assertNotIn("private-token", request.full_url)
-            if requested_type == "reel":
-                self.assertEqual(body["share_to_feed"], ["true"])
+            self.assertEqual(body["share_to_feed"], [feed])
 
     def test_facebook_video_uses_versioned_video_host_and_file_url(self):
         with patch(
@@ -1120,7 +1119,7 @@ class VideoPublishingTests(unittest.TestCase):
             "v27.0",
         )
 
-    def test_instagram_video_and_reel_publishing_are_disabled_before_claim(self):
+    def test_instagram_photo_route_rejects_video_and_reel_before_claim(self):
         for media_type in ("video", "reel"):
             with self.subTest(media_type=media_type):
                 post = self.create_post(media_type=media_type)
@@ -1130,7 +1129,7 @@ class VideoPublishingTests(unittest.TestCase):
                         "get_instagram_publish_api_key",
                         return_value="publish-key",
                     ),
-                    patch.object(main, "get_instagram_credentials") as credentials,
+                    patch.object(main, "_get_instagram_credentials_for_owner") as credentials,
                     patch.object(main, "create_image_container") as create_image,
                     patch.object(main, "publish_container") as publish,
                 ):
@@ -1162,7 +1161,7 @@ class VideoPublishingTests(unittest.TestCase):
                 "get_instagram_publish_api_key",
                 return_value="publish-key",
             ),
-            patch.object(main, "get_instagram_credentials") as credentials,
+            patch.object(main, "_get_instagram_credentials_for_owner") as credentials,
             patch.object(main, "wait_for_container") as wait,
             patch.object(main, "publish_container") as publish,
         ):
@@ -1214,7 +1213,7 @@ class VideoPublishingTests(unittest.TestCase):
         self.session.commit()
         with (
             patch.object(main, "get_instagram_publish_api_key", return_value="publish-key"),
-            patch.object(main, "get_instagram_credentials") as credentials,
+            patch.object(main, "_get_instagram_credentials_for_owner") as credentials,
         ):
             with self.assertRaises(HTTPException) as raised:
                 main.publish_instagram_post(

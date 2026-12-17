@@ -33,6 +33,9 @@ class PostCreate(BaseModel):
     image_url: str | None = None
     media_asset_id: UUID | None = None
     facebook_page_id: StrictStr | None = Field(default=None, max_length=255)
+    instagram_account_id: StrictStr | None = Field(
+        default=None, max_length=64, pattern=r"^[0-9]+$"
+    )
 
     @field_validator("facebook_page_id")
     @classmethod

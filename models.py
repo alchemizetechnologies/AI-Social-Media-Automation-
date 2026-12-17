@@ -626,6 +626,10 @@ class Post(Base):
             "media_type",
             name="uq_posts_facebook_video_job_binding",
         ),
+        UniqueConstraint(
+            "id", "owner_user_id", "instagram_account_id", "media_asset_id", "platform", "media_type",
+            name="uq_posts_instagram_video_job_binding",
+        ),
         ForeignKeyConstraint(
             ["owner_user_id", "facebook_page_id"],
             [
@@ -702,6 +706,68 @@ class Post(Base):
     facebook_video_id = Column(String(255), nullable=True)
     facebook_permalink = Column(String(2048), nullable=True)
     facebook_publish_started_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class InstagramVideoJob(Base):
+    __tablename__ = "instagram_video_jobs"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["post_id", "owner_user_id", "account_id", "asset_id", "platform", "media_type"],
+            ["posts.id", "posts.owner_user_id", "posts.instagram_account_id",
+             "posts.media_asset_id", "posts.platform", "posts.media_type"],
+            onupdate="RESTRICT", ondelete="RESTRICT", name="fk_instagram_video_post",
+        ),
+        ForeignKeyConstraint(
+            ["owner_user_id", "account_id"],
+            ["instagram_account_credentials.internal_user_id", "instagram_account_credentials.instagram_user_id"],
+            onupdate="RESTRICT", ondelete="RESTRICT", name="fk_instagram_video_account",
+        ),
+        ForeignKeyConstraint(
+            ["asset_id", "owner_user_id", "media_type"],
+            ["media_assets.id", "media_assets.owner_user_id", "media_assets.media_type"],
+            onupdate="RESTRICT", ondelete="RESTRICT", name="fk_instagram_video_asset",
+        ),
+        CheckConstraint("platform = 'instagram'", name="ck_instagram_video_platform"),
+        CheckConstraint("length(account_id) BETWEEN 1 AND 64", name="ck_instagram_video_account"),
+        CheckConstraint("media_type IN ('video', 'reel')", name="ck_instagram_video_type"),
+        CheckConstraint("generation > 0", name="ck_instagram_video_generation"),
+        CheckConstraint(
+            "(state IN ('queued','creating','processing','publishing')) = (due_at IS NOT NULL)",
+            name="ck_instagram_video_due",
+        ),
+        CheckConstraint(
+            "(state IN ('creating','processing')) = (capability_hash IS NOT NULL) "
+            "AND (capability_hash IS NULL OR expires_at IS NOT NULL)",
+            name="ck_instagram_video_capability",
+        ),
+        CheckConstraint(
+            "state NOT IN ('processing','publishing','published') OR container_id IS NOT NULL",
+            name="ck_instagram_video_container",
+        ),
+        CheckConstraint(
+            "state IN ('queued','creating','processing','publishing','failed',"
+            "'reconciliation_required','published')",
+            name="ck_instagram_video_state",
+        ),
+        Index("ix_instagram_video_due", "state", "due_at"),
+    )
+
+    post_id = Column(Integer, primary_key=True, autoincrement=False)
+    owner_user_id = Column(String(36), nullable=False)
+    account_id = Column(String(255), nullable=False)
+    asset_id = Column(Uuid(as_uuid=False), nullable=False)
+    platform = Column(String(50), nullable=False, server_default=text("'instagram'"))
+    media_type = Column(String(16), nullable=False)
+    binding = Column(String(64), nullable=False)
+    state = Column(String(32), nullable=False)
+    generation = Column(Integer, nullable=False)
+    container_id = Column(String(255))
+    capability_hash = Column(String(64), unique=True)
+    expires_at = Column(DateTime(timezone=True))
+    due_at = Column(DateTime(timezone=True))
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
+    error_code = Column(String(64))
 
 
 class FacebookVideoJob(Base):

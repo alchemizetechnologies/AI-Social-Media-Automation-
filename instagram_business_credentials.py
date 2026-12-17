@@ -6,15 +6,15 @@ from uuid import uuid4
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from instagram_credentials import (
     ENCRYPTION_KEY_VERSION,
-    InstagramCredentialDecryptionError,
     _validate_account_id,
     decrypt_instagram_business_connection_token,
     encrypt_instagram_business_connection_token,
 )
+from instagram_oauth import INSTAGRAM_REQUIRED_PERMISSIONS
 from models import (
     InstagramAccountCredential,
     InstagramBusinessConnection,
@@ -567,21 +567,79 @@ def replace_instagram_business_connection_token(
     return connection
 
 
+def instagram_publishing_binding(
+    db: Session, internal_user_id: str, instagram_account_id: str
+) -> tuple[str, datetime, str, int] | None:
+    """Snapshot the rows already locked by get_instagram_publishing_token."""
+    account = InstagramAccountCredential
+    connection = InstagramBusinessConnection
+    row = db.execute(
+        select(account.id, account.updated_at, connection.id, connection.token_version)
+        .join_from(
+            account, connection,
+            (connection.id == account.business_connection_id)
+            & (connection.internal_user_id == account.internal_user_id),
+        )
+        .where(
+            account.internal_user_id == internal_user_id,
+            account.instagram_user_id == instagram_account_id,
+            account.is_active.is_(True),
+            connection.connection_status == "active",
+        )
+    ).one_or_none()
+    return tuple(row) if row else None
+
+
+def get_instagram_publishing_token(
+    db: Session,
+    internal_user_id: str,
+    instagram_account_id: str,
+    now: datetime | None = None,
+) -> str | None:
+    """Resolve only explicitly targeted business accounts with verified grants."""
+    if (
+        not isinstance(internal_user_id, str)
+        or not 1 <= len(internal_user_id) <= 36
+        or not internal_user_id.isprintable()
+        or any(char.isspace() for char in internal_user_id)
+        or not isinstance(instagram_account_id, str)
+        or not 1 <= len(instagram_account_id) <= 64
+        or not instagram_account_id.isascii()
+        or not instagram_account_id.isdecimal()
+    ):
+        return None
+    token = get_instagram_business_connection_token(
+        db, internal_user_id, instagram_account_id, now, require_publishing=True
+    )
+    if not token or not token.isprintable() or any(char.isspace() for char in token):
+        return None
+    return token
+
+
 def get_instagram_business_connection_token(
     db: Session,
     internal_user_id: str,
     instagram_user_id: str,
     now: datetime | None = None,
+    *,
+    require_publishing: bool = False,
 ) -> str | None:
     if not internal_user_id or not instagram_user_id:
         return None
     current_time = _utc_datetime(now or datetime.now(timezone.utc))
-    row = db.execute(
+    # Read scalar values, never potentially stale ORM instances after token rotation.
+    connection = InstagramBusinessConnection
+    query = (
         select(
-            InstagramAccountCredential,
-            InstagramBusinessConnection,
+            connection.encrypted_system_user_token,
+            connection.internal_user_id,
+            connection.id,
+            connection.encryption_key_version,
+            connection.token_version,
+            connection.token_expires_at,
         )
-        .join(
+        .join_from(
+            InstagramAccountCredential,
             InstagramBusinessConnection,
             (InstagramBusinessConnection.id
              == InstagramAccountCredential.business_connection_id)
@@ -595,7 +653,8 @@ def get_instagram_business_connection_token(
             InstagramBusinessConnection.connection_status == "active",
             InstagramBusinessConnection.encrypted_system_user_token.is_not(None),
             (
-                (InstagramBusinessConnection.token_expiry_kind == "never")
+                ((connection.token_expiry_kind == "never")
+                 & connection.token_expires_at.is_(None))
                 | (
                     (InstagramBusinessConnection.token_expiry_kind == "finite")
                     & (
@@ -605,20 +664,35 @@ def get_instagram_business_connection_token(
                 )
             ),
         )
-    ).first()
+    )
+    if require_publishing:
+        # One statement binds every grant to the exact row/version supplying
+        # the ciphertext. Keep the account, connection and grants locked until
+        # the caller completes its transaction.
+        for name in INSTAGRAM_REQUIRED_PERMISSIONS:
+            grant = aliased(InstagramBusinessConnectionPermission)
+            query = query.join_from(
+                connection,
+                grant,
+                (grant.business_connection_id == connection.id)
+                & (grant.internal_user_id == connection.internal_user_id)
+                & (grant.permission == name)
+                & grant.verified_granted_at.is_not(None),
+            )
+        query = query.where(connection.token_version > 0).with_for_update(read=True)
+    row = db.execute(query).one_or_none()
     if row is None:
         return None
-
-    _account, connection = row
-    try:
-        return decrypt_instagram_business_connection_token(
-            connection.encrypted_system_user_token,
-            connection.internal_user_id,
-            connection.id,
-            connection.encryption_key_version,
-        )
-    except InstagramCredentialDecryptionError:
-        raise
+    # A lock wait may have outlasted a finite token.
+    if require_publishing and row.token_expires_at is not None:
+        if _utc_datetime(row.token_expires_at) <= _utc_datetime(now or datetime.now(timezone.utc)):
+            return None
+    return decrypt_instagram_business_connection_token(
+        row.encrypted_system_user_token,
+        row.internal_user_id,
+        row.id,
+        row.encryption_key_version,
+    )
 
 
 def _transition_business_connection(

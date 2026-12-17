@@ -3,14 +3,23 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
+import authentication
 import main
+import reconcile_instagram
+from instagram_business_credentials import (
+    InstagramBusinessAccount,
+    store_instagram_business_connection,
+)
 from authentication import AuthenticatedUser
 from database import Base
 from facebook_publishing import FacebookGraphAPIError, FacebookTransportError
@@ -35,7 +44,10 @@ from instagram_reconciliation import (
     InstagramReconciliationError,
     reconcile_post,
 )
-from models import FacebookPageCredential, Post
+from models import (
+    FacebookPageCredential, InstagramAccountCredential, InstagramBusinessConnection,
+    InstagramBusinessConnectionPermission, Post, User,
+)
 from reconcile_instagram import operator_key_matches
 
 
@@ -46,11 +58,352 @@ TEST_USER = AuthenticatedUser(
 )
 
 
+class InstagramOwnerPublishingTests(unittest.TestCase):
+    def setUp(self):
+        engine = create_engine(
+            "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}
+        )
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        self.db = sessionmaker(bind=engine)()
+        self.addCleanup(self.db.close)
+        self.enterContext(patch.dict(main.app.dependency_overrides, {main.get_db: lambda: self.db}))
+        self.enterContext(patch("instagram_credentials._encryption_key", return_value=os.urandom(32)))
+        self.enterContext(patch("authentication._is_backend_session_active", return_value=True))
+        self.identity = SimpleNamespace(
+            user_id=TEST_USER.user_id, user_name=TEST_USER.user_name,
+            internal_user_id=TEST_USER.internal_user_id, session_id="session", csrf_token="csrf",
+        )
+        self.enterContext(patch("authentication.decode_backend_session", return_value=self.identity))
+        self.client = TestClient(main.app, base_url="https://testserver")
+        self.addCleanup(self.client.close)
+        self.client.cookies.set(authentication.BACKEND_SESSION_COOKIE, "session")
+        self.client.cookies.set(authentication.BACKEND_CSRF_COOKIE, "csrf")
+        self.headers = {"X-CSRF-Token": "csrf", "X-Instagram-Publish-Key": "test"}
+        self.enterContext(patch.object(main, "get_instagram_publish_api_key", return_value="test"))
+        self.enterContext(patch.object(main, "get_instagram_graph_api_version", return_value="v27.0"))
+        self.enterContext(patch.object(main, "validate_public_image_url"))
+        self.create = self.enterContext(patch.object(main, "create_image_container", return_value="container"))
+        self.wait = self.enterContext(patch.object(main, "wait_for_container"))
+        self.publish = self.enterContext(patch.object(main, "publish_container", return_value="media"))
+        self.enterContext(patch.object(main, "get_media_permalink", return_value="https://example.com/post"))
+        self.shared = self.enterContext(patch("instagram_publishing.get_instagram_credentials"))
+        self.db.add(User(id=TEST_USER.internal_user_id))
+        self.db.flush()
+        for account in ("101", "102"):
+            store_instagram_business_connection(
+                self.db, TEST_USER.internal_user_id, account, "config", "fixture-" + account,
+                [InstagramBusinessAccount(account)], main.INSTAGRAM_REQUIRED_PERMISSIONS,
+                main.INSTAGRAM_REQUIRED_PERMISSIONS, "never",
+            )
+        self.post = Post(
+            user_id=TEST_USER.user_id, owner_user_id=TEST_USER.internal_user_id,
+            user_name=TEST_USER.user_name, platform="instagram", media_type="image",
+            instagram_account_id="102", status="pending", caption="photo",
+            image_url="https://cdn.example.com/image.jpg",
+        )
+        self.db.add(self.post)
+        self.db.commit()
+        self.url = f"/posts/{self.post.id}/publish/instagram"
+
+    def tearDown(self):
+        self.shared.assert_not_called()
+
+    def test_only_persisted_target_and_no_duplicate(self):
+        result = self.client.post(
+            self.url + "?instagram_account_id=101", headers=self.headers,
+            json={"instagram_account_id": "101"},
+        )
+        self.assertEqual(result.status_code, 200)
+        self.assertNotIn("fixture-", result.text)
+        self.assertEqual(self.create.call_args.args[:2], ("fixture-102", "102"))
+        self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 409)
+        self.publish.assert_called_once_with("fixture-102", "102", "container", "v27.0")
+        self.db.refresh(self.post)
+        self.assertEqual(self.post.instagram_media_id, "media")
+        self.assertEqual(self.post.instagram_status, "published")
+
+    def test_session_csrf_key_and_post_owner(self):
+        for header, status in (("X-CSRF-Token", 403), ("X-Instagram-Publish-Key", 401)):
+            result = self.client.post(self.url, headers={**self.headers, header: "wrong"})
+            self.assertEqual(result.status_code, status)
+        self.identity.internal_user_id = "other"
+        self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 404)
+        self.client.cookies.clear()
+        self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 401)
+        self.create.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_untargeted_post_cannot_be_targeted_by_request(self):
+        self.post.instagram_account_id = None
+        self.db.commit()
+        result = self.client.post(self.url, headers=self.headers, json={"instagram_account_id": "101"})
+        self.assertEqual(result.status_code, 409)
+        self.create.assert_not_called()
+
+    def remove_grant(self, *args):
+        permission = InstagramBusinessConnectionPermission
+        self.db.query(permission).filter(permission.permission == "instagram_content_publish").update(
+            {permission.verified_granted_at: None}
+        )
+        self.db.commit()
+
+    def test_unverified_grant_blocks_claim(self):
+        self.remove_grant()
+        self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 503)
+        self.create.assert_not_called()
+        self.assertEqual(self.post.status, "pending")
+
+    def test_permission_loss_during_polling_blocks_publication(self):
+        self.wait.side_effect = self.remove_grant
+        self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 503)
+        self.publish.assert_not_called()
+        self.db.refresh(self.post)
+        self.assertEqual(self.post.status, "failed")
+        self.assertEqual(self.post.instagram_container_id, "container")
+        self.assertIsNone(self.post.instagram_publish_started_at)
+
+    def test_retry_requires_verified_grants_and_unambiguous_failure(self):
+        self.post.status = "failed"
+        self.post.instagram_status = "reconciliation_required"
+        self.post.instagram_container_id = "existing"
+        self.db.commit()
+        self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 409)
+        self.post.instagram_status = "failed"
+        self.remove_grant()
+        self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 503)
+        self.create.assert_not_called()
+        self.wait.assert_not_called()
+        self.publish.assert_not_called()
+
+    @patch("instagram_publishing._graph_request", return_value={"id": "existing", "owner": {"id": "102"}})
+    def test_resume_uses_exact_account_and_existing_container(self, verify):
+        self.post.status = self.post.instagram_status = "failed"
+        self.post.instagram_container_id = "existing"
+        self.db.commit()
+        self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 200)
+        self.create.assert_not_called()
+        self.assertEqual(verify.call_args.args[:3], ("GET", "/existing", "fixture-102"))
+        self.publish.assert_called_once_with("fixture-102", "102", "existing", "v27.0")
+
+    def test_unverifiable_or_foreign_container_never_resumes(self):
+        self.post.status = self.post.instagram_status = "failed"
+        self.post.instagram_container_id = "existing"
+        self.db.commit()
+        for response in ({"id": "existing"}, {"id": "existing", "owner": {"id": "101"}},
+                         {"id": "other", "owner": {"id": "102"}}):
+            with patch("instagram_publishing._graph_request", return_value=response):
+                self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 502)
+        self.create.assert_not_called()
+        self.wait.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_instagram_network_boundaries_have_no_transaction(self):
+        def outside_transaction(value):
+            def check(*args):
+                self.assertFalse(self.db.in_transaction())
+                return value
+            return check
+
+        self.create.side_effect = outside_transaction("container")
+        self.wait.side_effect = outside_transaction(None)
+        self.publish.side_effect = outside_transaction("media")
+        with patch.object(main, "get_media_permalink", side_effect=outside_transaction("link")):
+            self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 200)
+        with patch("instagram_reconciliation.get_reconciliation_media", side_effect=outside_transaction({
+            "id": "media", "owner": {"id": "102"}, "media_type": "IMAGE", "permalink": "link",
+        })):
+            self.recover()
+
+    def rotate_version(self, *args):
+        connection = InstagramBusinessConnection
+        self.db.query(connection).filter(connection.client_business_id == "102").update(
+            {connection.token_version: connection.token_version + 1}
+        )
+        self.db.commit()
+
+    def test_version_change_with_identical_token_blocks_publish(self):
+        self.wait.side_effect = self.rotate_version
+        self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 503)
+        self.publish.assert_not_called()
+        self.assertIsNone(self.post.instagram_publish_started_at)
+
+    def test_rotation_in_flight_leaves_durable_attempt_blocked(self):
+        def publish(*args):
+            self.rotate_version()
+            return "remote-result"
+
+        self.publish.side_effect = publish
+        with patch.object(main, "_cross_post_to_facebook") as crosspost:
+            result = self.client.post(self.url, headers=self.headers)
+            self.assertEqual(result.status_code, 503)
+            self.assertFalse(result.json()["detail"]["retry_publish"])
+            crosspost.assert_not_called()
+        self.db.refresh(self.post)
+        self.assertIsNotNone(self.post.instagram_publish_started_at)
+        self.assertIsNone(self.post.instagram_media_id)
+        self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 409)
+        self.publish.assert_called_once()
+
+    def test_connection_reassignment_during_poll_blocks_publish(self):
+        def reassign(*args):
+            connection = self.db.query(InstagramBusinessConnection).filter_by(client_business_id="101").one()
+            account = self.db.query(InstagramAccountCredential).filter_by(instagram_user_id="102").one()
+            account.business_connection_id = connection.id
+            self.db.commit()
+        self.wait.side_effect = reassign
+        self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 503)
+        self.publish.assert_not_called()
+
+    def test_reconciliation_rotation_blocks_write(self):
+        self.post.status = "published"
+        self.post.instagram_media_id = "saved"
+        self.db.commit()
+        def rotate(*args):
+            self.rotate_version()
+            return {"id": "saved", "owner": {"id": "102"}, "media_type": "IMAGE",
+                    "timestamp": datetime.now(timezone.utc).isoformat(), "permalink": "link"}
+        with patch("instagram_reconciliation.get_reconciliation_media", side_effect=rotate):
+            with self.assertRaisesRegex(InstagramReconciliationError, "credentials changed"):
+                self.recover()
+        self.assertIsNone(self.post.instagram_permalink)
+        self.publish.assert_not_called()
+
+    def test_ambiguous_candidates_preserve_block_and_facebook_results(self):
+        self.post.status = self.post.instagram_status = "reconciliation_required"
+        self.post.instagram_publish_started_at = datetime.now(timezone.utc)
+        self.post.facebook_status = "published"
+        self.post.facebook_post_id = "facebook-result"
+        self.post.facebook_permalink = "facebook-link"
+        self.db.commit()
+        candidate = {"id": "first", "caption": "photo", "media_type": "IMAGE",
+                     "timestamp": datetime.now(timezone.utc).isoformat(), "permalink": "link"}
+        def read(*args):
+            self.assertFalse(self.db.in_transaction())
+            return [candidate, {**candidate, "id": "second"}]
+        with patch("instagram_reconciliation.get_account_media", side_effect=read):
+            with self.assertRaisesRegex(InstagramReconciliationError, "Multiple images"):
+                self.recover(confirmed_media_id="first", operator_confirmed=True)
+        self.assertIsNone(self.post.instagram_media_id)
+        self.assertEqual(self.post.status, "reconciliation_required")
+        with patch("instagram_reconciliation.get_account_media", return_value=[candidate]):
+            self.recover(confirmed_media_id="first", operator_confirmed=True)
+        self.db.refresh(self.post)
+        self.assertEqual(self.post.facebook_status, "published")
+        self.assertEqual(self.post.facebook_post_id, "facebook-result")
+        self.assertEqual(self.post.facebook_permalink, "facebook-link")
+        self.create.assert_not_called()
+        self.publish.assert_not_called()
+
+    def recover(self, **kwargs):
+        return reconcile_post(self.db, self.post.id, TEST_USER.internal_user_id, "v27.0", **kwargs)
+
+    def test_reconciliation_rejects_unlinked_and_unverified_targets_before_remote_read(self):
+        self.post.status = "published"
+        self.post.instagram_media_id = "saved"
+        self.remove_grant()
+        with patch("instagram_reconciliation.get_reconciliation_media") as read:
+            for target in ("102", None, "999"):
+                self.post.instagram_account_id = target
+                self.db.commit()
+                with self.assertRaises(InstagramReconciliationError):
+                    self.recover()
+            read.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_reconciliation_checks_remote_owner_id_and_image_type(self):
+        self.post.status = "published"
+        self.post.instagram_media_id = "saved"
+        self.db.commit()
+        with patch("instagram_reconciliation.get_reconciliation_media") as read:
+            for override in ({"owner": {"id": "101"}}, {"owner": None},
+                             {"id": "different"}, {"media_type": "VIDEO"}):
+                read.return_value = {
+                    "id": "saved", "owner": {"id": "102"}, "media_type": "IMAGE",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "permalink": "https://www.instagram.com/p/example/", **override,
+                }
+                with self.assertRaises(InstagramReconciliationError):
+                    self.recover()
+                read.assert_called_with("fixture-102", "saved", "v27.0")
+                self.assertIsNone(self.post.instagram_permalink)
+        self.publish.assert_not_called()
+
+    def test_reconciliation_rejects_target_change_during_verification(self):
+        self.post.status = "published"
+        self.post.instagram_media_id = "saved"
+        self.db.commit()
+
+        def change_target(*args):
+            self.post.instagram_account_id = "101"
+            self.db.commit()
+            return {
+                "id": "saved", "owner": {"id": "102"}, "media_type": "IMAGE",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "permalink": "https://www.instagram.com/p/example/",
+            }
+
+        with patch("instagram_reconciliation.get_reconciliation_media", side_effect=change_target):
+            with self.assertRaisesRegex(InstagramReconciliationError, "state changed"):
+                self.recover()
+        self.db.refresh(self.post)
+        self.assertIsNone(self.post.instagram_permalink)
+        self.publish.assert_not_called()
+
+    def test_uncertain_recovery_requires_confirmation_and_matching_account_media(self):
+        self.post.status = self.post.instagram_status = "reconciliation_required"
+        self.post.instagram_publish_started_at = datetime.now(timezone.utc)
+        self.db.commit()
+        with patch("instagram_reconciliation.get_account_media") as read:
+            with self.assertRaises(InstagramReconciliationError):
+                self.recover(confirmed_media_id="confirmed")
+            read.assert_not_called()
+            candidate = {
+                "id": "confirmed", "owner": {"id": "102"}, "media_type": "IMAGE",
+                "timestamp": datetime.now(timezone.utc).isoformat(), "caption": "photo",
+                "permalink": "https://www.instagram.com/p/example/",
+            }
+            for override in ({"owner": {"id": "101"}}, {"id": "other"}, {"caption": "other"},
+                             {"timestamp": "2000-01-01T00:00:00Z"}, {"media_type": "VIDEO"}):
+                read.return_value = [{**candidate, **override}]
+                with self.assertRaises(InstagramReconciliationError):
+                    self.recover(confirmed_media_id="confirmed", operator_confirmed=True)
+            read.return_value = [candidate]
+            self.recover(confirmed_media_id="confirmed", operator_confirmed=True)
+            read.assert_called_with("fixture-102", "102", "v27.0")
+        self.db.refresh(self.post)
+        self.assertEqual(self.post.status, "published")
+        self.assertEqual(self.post.instagram_status, "published")
+        self.assertEqual(self.post.instagram_media_id, "confirmed")
+        self.assertIsNotNone(self.post.published_at)
+        self.create.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_changed_account_during_polling_invalidates_claim(self):
+        def change_target(*args):
+            self.post.instagram_account_id = "101"
+            self.db.commit()
+
+        self.wait.side_effect = change_target
+        self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 409)
+        self.publish.assert_not_called()
+        self.db.refresh(self.post)
+        self.assertIsNone(self.post.instagram_publish_started_at)
+
+
 class InstagramPublishingTests(unittest.TestCase):
     def setUp(self):
         self.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(self.engine)
         self.session = sessionmaker(bind=self.engine)()
+        self.enterContext(patch("instagram_credentials._encryption_key", return_value=os.urandom(32)))
+        self.session.add(User(id=TEST_USER.internal_user_id))
+        self.session.flush()
+        store_instagram_business_connection(
+            self.session, TEST_USER.internal_user_id, "101", "config", "private-token",
+            [InstagramBusinessAccount("101")], main.INSTAGRAM_REQUIRED_PERMISSIONS,
+            main.INSTAGRAM_REQUIRED_PERMISSIONS, "never",
+        )
         self.session.add(
             FacebookPageCredential(
                 internal_user_id=TEST_USER.internal_user_id,
@@ -61,12 +414,6 @@ class InstagramPublishingTests(unittest.TestCase):
             )
         )
         self.session.commit()
-        self.instagram_credentials_patch = patch.object(
-            main,
-            "_get_instagram_credentials_for_owner",
-            side_effect=lambda _db, _owner_id: main.get_instagram_credentials(),
-        )
-        self.instagram_credentials_patch.start()
         publish_instagram = main.publish_instagram_post
 
         def publish_as_test_user(*args, **kwargs):
@@ -93,7 +440,6 @@ class InstagramPublishingTests(unittest.TestCase):
     def tearDown(self):
         self.crosspost_patch.stop()
         self.publish_patch.stop()
-        self.instagram_credentials_patch.stop()
         self.session.close()
         self.engine.dispose()
 
@@ -113,6 +459,7 @@ class InstagramPublishingTests(unittest.TestCase):
             platform="instagram",
             status=status,
             facebook_page_id="page-id",
+            instagram_account_id="101",
             instagram_media_id=media_id,
             instagram_publish_started_at=publish_started_at,
         )
@@ -123,7 +470,7 @@ class InstagramPublishingTests(unittest.TestCase):
     def test_publishing_saves_instagram_media_details(self):
         post = self.create_post()
         with (
-            patch.object(main, "get_instagram_credentials", return_value=("private-token", "ig-user")),
+            patch.object(main, "_get_instagram_credentials_for_owner", return_value=("private-token", "101")),
             patch.object(main, "get_instagram_graph_api_version", return_value="v27.0"),
             patch.object(main, "get_instagram_publish_api_key", return_value="publish-key"),
             patch.object(main, "validate_public_image_url"),
@@ -155,11 +502,12 @@ class InstagramPublishingTests(unittest.TestCase):
 
     def test_publishing_is_blocked_without_owner_specific_credentials(self):
         post = self.create_post()
-        self.instagram_credentials_patch.stop()
+        post.instagram_account_id = "999"
+        self.session.commit()
 
         with (
             patch.object(main, "get_instagram_publish_api_key", return_value="ig-key"),
-            patch.object(main, "get_instagram_credentials") as shared_credentials,
+            patch("instagram_publishing.get_instagram_credentials") as shared_credentials,
             patch.object(main, "create_image_container") as create_container,
             patch.object(main, "publish_container") as publish,
         ):
@@ -192,7 +540,7 @@ class InstagramPublishingTests(unittest.TestCase):
             return "page-post-1"
 
         with (
-            patch.object(main, "get_instagram_credentials", return_value=("ig-token", "ig-user")),
+            patch.object(main, "_get_instagram_credentials_for_owner", return_value=("ig-token", "101")),
             patch.object(main, "get_instagram_graph_api_version", return_value="v27.0"),
             patch.object(main, "get_instagram_publish_api_key", return_value="ig-key"),
             patch.object(main, "validate_public_image_url"),
@@ -250,7 +598,7 @@ class InstagramPublishingTests(unittest.TestCase):
         post = self.create_post()
 
         with (
-            patch.object(main, "get_instagram_credentials", return_value=("ig-token", "ig-user")),
+            patch.object(main, "_get_instagram_credentials_for_owner", return_value=("ig-token", "101")),
             patch.object(main, "get_instagram_graph_api_version", return_value="v27.0"),
             patch.object(main, "get_instagram_publish_api_key", return_value="ig-key"),
             patch.object(main, "validate_public_image_url"),
@@ -337,7 +685,7 @@ class InstagramPublishingTests(unittest.TestCase):
         post = self.create_post()
         with (
             patch.object(main, "get_instagram_publish_api_key", return_value="publish-key"),
-            patch.object(main, "get_instagram_credentials") as credentials,
+            patch.object(main, "_get_instagram_credentials_for_owner") as credentials,
             patch.object(self.session, "get", wraps=self.session.get) as get_post,
         ):
             with self.assertRaises(HTTPException) as raised:
@@ -355,7 +703,7 @@ class InstagramPublishingTests(unittest.TestCase):
         post = self.create_post(status="published", media_id="existing-media")
         with (
             patch.object(main, "get_instagram_publish_api_key", return_value="publish-key"),
-            patch.object(main, "get_instagram_credentials") as credentials,
+            patch.object(main, "_get_instagram_credentials_for_owner") as credentials,
         ):
             with self.assertRaises(HTTPException) as raised:
                 main.publish_instagram_post(
@@ -393,8 +741,8 @@ class InstagramPublishingTests(unittest.TestCase):
             patch.object(main, "get_instagram_publish_api_key", return_value="publish-key"),
             patch.object(
                 main,
-                "get_instagram_credentials",
-                return_value=(token, "ig-user"),
+                "_get_instagram_credentials_for_owner",
+                return_value=(token, "101"),
             ),
             patch.object(main, "get_instagram_graph_api_version", return_value="v27.0"),
             patch.object(main, "validate_public_image_url"),
@@ -423,8 +771,8 @@ class InstagramPublishingTests(unittest.TestCase):
             patch.object(main, "get_instagram_publish_api_key", return_value="publish-key"),
             patch.object(
                 main,
-                "get_instagram_credentials",
-                return_value=("private-token", "ig-user"),
+                "_get_instagram_credentials_for_owner",
+                return_value=("private-token", "101"),
             ),
             patch.object(main, "get_instagram_graph_api_version", return_value="v27.0"),
             patch.object(main, "validate_public_image_url"),
@@ -464,8 +812,8 @@ class InstagramPublishingTests(unittest.TestCase):
             patch.object(main, "get_instagram_publish_api_key", return_value="publish-key"),
             patch.object(
                 main,
-                "get_instagram_credentials",
-                return_value=("private-token", "ig-user"),
+                "_get_instagram_credentials_for_owner",
+                return_value=("private-token", "101"),
             ),
             patch.object(main, "get_instagram_graph_api_version", return_value="v27.0"),
             patch.object(main, "validate_public_image_url"),
@@ -492,7 +840,8 @@ class InstagramPublishingTests(unittest.TestCase):
         self.assertIsNone(post.instagram_media_id)
         publish.assert_not_called()
 
-    def test_failed_unpublished_container_resumes_without_creating_another_container(self):
+    @patch("main.verify_saved_container_owner")
+    def test_failed_unpublished_container_resumes_without_creating_another_container(self, verify):
         post = self.create_post(status="failed")
         post.instagram_container_id = "container-ready"
         self.session.commit()
@@ -501,8 +850,8 @@ class InstagramPublishingTests(unittest.TestCase):
             patch.object(main, "get_instagram_publish_api_key", return_value="publish-key"),
             patch.object(
                 main,
-                "get_instagram_credentials",
-                return_value=("private-token", "ig-user"),
+                "_get_instagram_credentials_for_owner",
+                return_value=("private-token", "101"),
             ),
             patch.object(main, "get_instagram_graph_api_version", return_value="v27.0"),
             patch.object(main, "validate_public_image_url"),
@@ -526,7 +875,7 @@ class InstagramPublishingTests(unittest.TestCase):
         wait.assert_called_once_with("private-token", "container-ready", "v27.0")
         publish.assert_called_once_with(
             "private-token",
-            "ig-user",
+            "101",
             "container-ready",
             "v27.0",
         )
@@ -545,15 +894,13 @@ class InstagramPublishingTests(unittest.TestCase):
         self.session.commit()
 
         with patch(
-            "instagram_reconciliation.get_media_permalink"
+            "instagram_reconciliation.get_reconciliation_media"
         ) as get_permalink:
             with self.assertRaises(InstagramReconciliationError):
                 reconcile_post(
                     self.session,
                     post.id,
                     TEST_USER.internal_user_id,
-                    "private-token",
-                    "ig-user",
                     "v27.0",
                 )
 
@@ -590,7 +937,8 @@ class InstagramPublishingTests(unittest.TestCase):
         )
         self.assertNotIn("private-token", raised.exception.message)
 
-    def test_published_container_is_blocked_for_reconciliation(self):
+    @patch("main.verify_saved_container_owner")
+    def test_published_container_is_blocked_for_reconciliation(self, verify):
         self.crosspost_patch.stop()
         post = self.create_post(status="failed")
         post.instagram_container_id = "already-published-container"
@@ -605,8 +953,8 @@ class InstagramPublishingTests(unittest.TestCase):
             patch.object(main, "get_instagram_publish_api_key", return_value="publish-key"),
             patch.object(
                 main,
-                "get_instagram_credentials",
-                return_value=("private-token", "ig-user"),
+                "_get_instagram_credentials_for_owner",
+                return_value=("private-token", "101"),
             ),
             patch.object(main, "get_instagram_graph_api_version", return_value="v27.0"),
             patch.object(main, "validate_public_image_url"),
@@ -639,8 +987,8 @@ class InstagramPublishingTests(unittest.TestCase):
             patch.object(main, "get_instagram_publish_api_key", return_value="publish-key"),
             patch.object(
                 main,
-                "get_instagram_credentials",
-                return_value=("private-token", "ig-user"),
+                "_get_instagram_credentials_for_owner",
+                return_value=("private-token", "101"),
             ),
             patch.object(main, "get_instagram_graph_api_version", return_value="v27.0"),
             patch.object(main, "validate_public_image_url"),
@@ -692,8 +1040,8 @@ class InstagramPublishingTests(unittest.TestCase):
             patch.object(main, "get_instagram_publish_api_key", return_value="publish-key"),
             patch.object(
                 main,
-                "get_instagram_credentials",
-                return_value=("private-token", "ig-user"),
+                "_get_instagram_credentials_for_owner",
+                return_value=("private-token", "101"),
             ),
             patch.object(main, "get_instagram_graph_api_version", return_value="v27.0"),
             patch.object(main, "validate_public_image_url"),
@@ -722,6 +1070,7 @@ class InstagramPublishingTests(unittest.TestCase):
 
         candidate = {
             "id": "media-1",
+            "media_type": "IMAGE",
             "caption": "test caption",
             "timestamp": post.instagram_publish_started_at.isoformat(),
             "permalink": "https://www.instagram.com/p/recovered/",
@@ -734,8 +1083,6 @@ class InstagramPublishingTests(unittest.TestCase):
                 self.session,
                 post.id,
                 TEST_USER.internal_user_id,
-                "private-token",
-                "ig-user",
                 "v27.0",
                 confirmed_media_id="media-1",
                 operator_confirmed=True,
@@ -750,12 +1097,16 @@ class InstagramPublishingTests(unittest.TestCase):
         )
         publish.assert_called_once()
 
-    def test_saved_media_id_recovery_fetches_only_permalink(self):
+    def test_saved_media_id_recovery_verifies_owner_without_listing(self):
         post = self.create_post(status="published", media_id="media-saved")
         with (
             patch(
-                "instagram_reconciliation.get_media_permalink",
-                return_value="https://www.instagram.com/p/saved/",
+                "instagram_reconciliation.get_reconciliation_media",
+                return_value={
+                    "id": "media-saved", "owner": {"id": "101"}, "media_type": "IMAGE",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "permalink": "https://www.instagram.com/p/saved/",
+                },
             ) as get_permalink,
             patch("instagram_reconciliation.get_account_media") as get_media,
         ):
@@ -763,8 +1114,6 @@ class InstagramPublishingTests(unittest.TestCase):
                 self.session,
                 post.id,
                 TEST_USER.internal_user_id,
-                "private-token",
-                "ig-user",
                 "v27.0",
             )
 
@@ -782,7 +1131,7 @@ class InstagramPublishingTests(unittest.TestCase):
     def test_reconciliation_rejects_mismatched_or_unowned_posts(self):
         post = self.create_post(status="published", media_id="media-saved")
         with (
-            patch("instagram_reconciliation.get_media_permalink") as get_permalink,
+            patch("instagram_reconciliation.get_reconciliation_media") as get_permalink,
             patch("instagram_reconciliation.get_account_media") as get_media,
         ):
             for expected_owner_user_id in (
@@ -795,8 +1144,6 @@ class InstagramPublishingTests(unittest.TestCase):
                             self.session,
                             post.id,
                             expected_owner_user_id,
-                            "private-token",
-                            "ig-user",
                             "v27.0",
                         )
 
@@ -819,8 +1166,8 @@ class InstagramPublishingTests(unittest.TestCase):
             patch.object(main, "get_instagram_publish_api_key", return_value="publish-key"),
             patch.object(
                 main,
-                "get_instagram_credentials",
-                return_value=("private-token", "ig-user"),
+                "_get_instagram_credentials_for_owner",
+                return_value=("private-token", "101"),
             ),
             patch.object(main, "get_instagram_graph_api_version", return_value="v27.0"),
             patch.object(main, "validate_public_image_url"),
@@ -849,8 +1196,12 @@ class InstagramPublishingTests(unittest.TestCase):
 
         with (
             patch(
-                "instagram_reconciliation.get_media_permalink",
-                return_value="https://www.instagram.com/p/recovered/",
+                "instagram_reconciliation.get_reconciliation_media",
+                return_value={
+                    "id": "media-1", "owner": {"id": "101"}, "media_type": "IMAGE",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "permalink": "https://www.instagram.com/p/recovered/",
+                },
             ) as get_permalink,
             patch("instagram_reconciliation.get_account_media") as get_media,
         ):
@@ -858,8 +1209,6 @@ class InstagramPublishingTests(unittest.TestCase):
                 self.session,
                 post.id,
                 TEST_USER.internal_user_id,
-                "private-token",
-                "ig-user",
                 "v27.0",
             )
 
@@ -871,6 +1220,24 @@ class InstagramPublishingTests(unittest.TestCase):
         get_permalink.assert_called_once()
         get_media.assert_not_called()
         publish.assert_called_once()
+
+    def test_operator_command_rejects_bad_key_or_missing_confirmation_before_database(self):
+        with (
+            patch("sys.argv", ["reconcile_instagram.py", "--post-id", "1",
+                               "--owner-user-id", TEST_USER.internal_user_id, "--media-id", "123"]),
+            patch.object(reconcile_instagram, "get_instagram_reconciliation_api_key", return_value="test"),
+            patch("getpass.getpass", side_effect=["wrong", "test"]),
+            patch("builtins.input", return_value="cancel") as confirm,
+            patch("builtins.print"),
+            patch("database.SessionLocal") as session,
+            patch("instagram_publishing.get_instagram_credentials") as shared,
+        ):
+            self.assertEqual(reconcile_instagram.main(), 2)
+            confirm.assert_not_called()
+            self.assertEqual(reconcile_instagram.main(), 2)
+            confirm.assert_called_once()
+            session.assert_not_called()
+            shared.assert_not_called()
 
     def test_operator_authorization_compares_keys(self):
         self.assertTrue(operator_key_matches("operator-key", "operator-key"))
