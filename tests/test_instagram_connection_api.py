@@ -52,6 +52,9 @@ TEST_ENV = {
     ),
     "INSTAGRAM_UNIFIED_LOGIN_TOKEN_EXPIRY_KIND": "never",
     "INSTAGRAM_GRAPH_API_VERSION": "v27.0",
+    # This scenario intentionally exercises many OAuth state transitions;
+    # rate-limit behavior is covered by dedicated tests.
+    "RATE_LIMIT_OAUTH_MAX": "100",
     "INSTAGRAM_ACCOUNT_TOKEN_ENCRYPTION_KEY": base64.b64encode(
         bytes(range(32))
     ).decode("ascii"),

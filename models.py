@@ -708,6 +708,111 @@ class Post(Base):
     facebook_publish_started_at = Column(DateTime(timezone=True), nullable=True)
 
 
+class PublishingGroup(Base):
+    __tablename__ = "publishing_groups"
+    __table_args__ = (
+        UniqueConstraint("owner_user_id", "idempotency_key", name="uq_publishing_owner_key"),
+        UniqueConstraint("id", "owner_user_id", "media_asset_id", "media_type",
+                         name="uq_publishing_group_binding"),
+        ForeignKeyConstraint(
+            ["media_asset_id", "owner_user_id", "media_type"],
+            ["media_assets.id", "media_assets.owner_user_id", "media_assets.media_type"],
+            name="fk_publishing_group_asset", ondelete="RESTRICT", onupdate="RESTRICT",
+        ),
+        CheckConstraint("length(trim(idempotency_key)) > 0 AND length(request_hash) = 64",
+                        name="ck_publishing_request"),
+        CheckConstraint("cancelled_at IS NULL OR completed_at IS NULL", name="ck_publishing_group_end"),
+        Index("ix_publishing_history", "owner_user_id", "created_at", "id"),
+        Index("ix_publishing_group_due", "scheduled_at", "id",
+              postgresql_where=text("cancelled_at IS NULL AND completed_at IS NULL")),
+    )
+
+    id = Column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    owner_user_id = Column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    idempotency_key = Column(String(128), nullable=False)
+    request_hash = Column(String(64), nullable=False)
+    caption = Column(String(2200), nullable=False)
+    media_asset_id = Column(Uuid(as_uuid=False), nullable=False)
+    media_type = Column(String(16), nullable=False)
+    scheduled_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
+    cancelled_at = Column(DateTime(timezone=True))
+    completed_at = Column(DateTime(timezone=True))
+
+
+class PublishingDestination(Base):
+    __tablename__ = "publishing_destinations"
+    __table_args__ = (
+        UniqueConstraint("group_id", "platform", name="uq_publishing_platform"),
+        Index("uq_ig_sync_destination", "group_id", "owner_user_id", "facebook_page_id", "media_type",
+              unique=True),
+        UniqueConstraint("post_id", name="uq_publishing_post"),
+        ForeignKeyConstraint(
+            ["group_id", "owner_user_id", "media_asset_id", "media_type"],
+            ["publishing_groups.id", "publishing_groups.owner_user_id",
+             "publishing_groups.media_asset_id", "publishing_groups.media_type"],
+            name="fk_publishing_group", ondelete="RESTRICT", onupdate="RESTRICT",
+        ),
+        # Exactly one non-null target activates its matching composite post FK.
+        *(
+            ForeignKeyConstraint(
+                ["post_id", "owner_user_id", target, "media_asset_id", "platform", "media_type"],
+                ["posts.id", "posts.owner_user_id", "posts." + target,
+                 "posts.media_asset_id", "posts.platform", "posts.media_type"],
+                name="fk_publishing_" + platform + "_post", ondelete="RESTRICT", onupdate="RESTRICT",
+            )
+            for platform, target in (("facebook", "facebook_page_id"), ("instagram", "instagram_account_id"))
+        ),
+        CheckConstraint(
+            "(platform = 'facebook' AND facebook_page_id IS NOT NULL AND instagram_account_id IS NULL "
+            "AND media_type IN ('image','video','reel')) OR (platform = 'instagram' AND instagram_account_id "
+            "IS NOT NULL AND facebook_page_id IS NULL AND media_type IN ('image','video','reel'))",
+            name="ck_publishing_target",
+        ),
+        CheckConstraint("status IN ('pending','claimed','submitted','retry_wait','published',"
+                        "'failed','reconciliation_required','cancelled')", name="ck_publishing_status"),
+        CheckConstraint("attempt_count >= 0 AND claim_generation >= 0", name="ck_publishing_counters"),
+        CheckConstraint(
+            "(status = 'claimed' AND claimed_at IS NOT NULL AND lease_owner IS NOT NULL "
+            "AND length(trim(lease_owner)) > 0 AND lease_expires_at IS NOT NULL "
+            "AND lease_expires_at > claimed_at AND claim_generation > 0) OR "
+            "(status <> 'claimed' AND lease_owner IS NULL AND lease_expires_at IS NULL)",
+            name="ck_publishing_lease",
+        ),
+        CheckConstraint("(status = 'retry_wait') = (next_retry_at IS NOT NULL)", name="ck_publishing_retry"),
+        CheckConstraint("(status = 'cancelled') = (cancelled_at IS NOT NULL)", name="ck_publishing_cancel"),
+        CheckConstraint("(status IN ('published','failed')) = (completed_at IS NOT NULL)",
+                        name="ck_publishing_complete"),
+        Index("ix_publishing_pending", "status", "group_id"),
+        Index("ix_publishing_retry", "next_retry_at", "id", postgresql_where=text("status = 'retry_wait'")),
+        Index("ix_publishing_lease", "lease_expires_at", "id", postgresql_where=text("status = 'claimed'")),
+    )
+
+    id = Column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    group_id = Column(Uuid(as_uuid=False), nullable=False)
+    post_id = Column(Integer, nullable=False)
+    owner_user_id = Column(String(36), nullable=False)
+    media_asset_id = Column(Uuid(as_uuid=False), nullable=False)
+    media_type = Column(String(16), nullable=False)
+    platform = Column(String(50), nullable=False)
+    facebook_page_id = Column(String(255))
+    instagram_account_id = Column(String(255))
+    status = Column(String(32), nullable=False, server_default=text("'pending'"))
+    attempt_count = Column(Integer, nullable=False, server_default=text("0"))
+    claim_generation = Column(BigInteger, nullable=False, server_default=text("0"))
+    lease_owner = Column(String(128))
+    lease_expires_at = Column(DateTime(timezone=True))
+    claimed_at = Column(DateTime(timezone=True))
+    submitted_at = Column(DateTime(timezone=True))
+    next_retry_at = Column(DateTime(timezone=True))
+    error_code = Column(String(64))
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
+    cancelled_at = Column(DateTime(timezone=True))
+    completed_at = Column(DateTime(timezone=True))
+
+
 class InstagramVideoJob(Base):
     __tablename__ = "instagram_video_jobs"
     __table_args__ = (
@@ -768,6 +873,89 @@ class InstagramVideoJob(Base):
     created_at = Column(DateTime(timezone=True), nullable=False)
     updated_at = Column(DateTime(timezone=True), nullable=False)
     error_code = Column(String(64))
+
+
+class FacebookReelJob(Base):
+    __tablename__ = "facebook_reel_jobs"
+    __table_args__ = (
+        ForeignKeyConstraint(["post_id"], ["publishing_destinations.post_id"],
+                             name="fk_fb_reel_destination", onupdate="RESTRICT", ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["post_id", "owner_user_id", "facebook_page_id", "media_asset_id", "platform", "media_type"],
+            ["posts.id", "posts.owner_user_id", "posts.facebook_page_id", "posts.media_asset_id",
+             "posts.platform", "posts.media_type"],
+            name="fk_fb_reel_post", onupdate="RESTRICT", ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["owner_user_id", "facebook_page_id"],
+            ["facebook_page_credentials.internal_user_id", "facebook_page_credentials.page_id"],
+            name="fk_fb_reel_page", onupdate="RESTRICT", ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["media_asset_id", "owner_user_id", "media_type"],
+            ["media_assets.id", "media_assets.owner_user_id", "media_assets.media_type"],
+            name="fk_fb_reel_asset", onupdate="RESTRICT", ondelete="RESTRICT"),
+        UniqueConstraint("remote_reel_id", name="uq_fb_reel_remote"),
+        CheckConstraint("(credential_binding IS NULL OR length(credential_binding) = 64) "
+                        "AND (content_binding IS NULL OR length(content_binding) = 64)",
+                        name="ck_fb_reel_binding"),
+        CheckConstraint("upload_url IS NULL OR (remote_reel_id IS NOT NULL AND "
+                        "substr(upload_url, 1, 42) = 'https://rupload.facebook.com/video-upload/')",
+                        name="ck_fb_reel_upload_url"),
+        CheckConstraint("upload_started_at IS NULL OR remote_reel_id IS NOT NULL",
+                        name="ck_fb_reel_upload_marker"),
+        CheckConstraint("platform = 'facebook' AND media_type = 'reel' AND length(trim(facebook_page_id)) > 0",
+                        name="ck_fb_reel_target"),
+        CheckConstraint("state IN ('queued','initializing','uploading','publishing','verifying',"
+                        "'published','failed','reconciliation_required','cancelled')", name="ck_fb_reel_state"),
+        CheckConstraint("generation >= 0 AND attempt_count >= 0 AND upload_attempts BETWEEN 0 AND 3 "
+                        "AND uploaded_bytes BETWEEN 0 AND 300000000",
+                        name="ck_fb_reel_counters"),
+        CheckConstraint("(lease_owner IS NULL AND lease_expires_at IS NULL) OR "
+                        "(lease_owner IS NOT NULL AND length(trim(lease_owner)) > 0 AND lease_expires_at IS NOT NULL "
+                        "AND generation > 0 AND state IN ('queued','initializing','uploading','publishing','verifying'))",
+                        name="ck_fb_reel_lease"),
+        CheckConstraint("(state IN ('queued','initializing','uploading','publishing','verifying')) "
+                        "= (due_at IS NOT NULL)", name="ck_fb_reel_due"),
+        CheckConstraint("(remote_reel_id IS NULL AND uploaded_bytes = 0 AND state IN "
+                        "('queued','initializing','failed','cancelled','reconciliation_required')) OR "
+                        "(remote_reel_id IS NOT NULL AND length(trim(remote_reel_id)) > 0 "
+                        "AND state NOT IN ('queued','initializing'))", name="ck_fb_reel_remote"),
+        CheckConstraint("(publish_started_at IS NOT NULL AND remote_reel_id IS NOT NULL AND state IN "
+                        "('publishing','verifying','published','reconciliation_required')) OR "
+                        "(publish_started_at IS NULL AND state NOT IN ('publishing','verifying','published'))",
+                        name="ck_fb_reel_attempt"),
+        CheckConstraint("(state = 'published') = (published_at IS NOT NULL) "
+                        "AND (permalink IS NULL OR state = 'published')", name="ck_fb_reel_result"),
+        Index("ix_fb_reel_due", "due_at", "post_id", postgresql_where=text("due_at IS NOT NULL")),
+        Index("ix_fb_reel_lease", "lease_expires_at", postgresql_where=text("lease_expires_at IS NOT NULL")),
+        Index("ix_fb_reel_page_attempt", "facebook_page_id", "publish_started_at"),
+    )
+
+    post_id = Column(Integer, primary_key=True, autoincrement=False)
+    owner_user_id = Column(String(36), nullable=False)
+    facebook_page_id = Column(String(255), nullable=False)
+    media_asset_id = Column(Uuid(as_uuid=False), nullable=False)
+    platform = Column(String(50), nullable=False, server_default=text("'facebook'"))
+    media_type = Column(String(16), nullable=False, server_default=text("'reel'"))
+    state = Column(String(32), nullable=False, server_default=text("'queued'"))
+    remote_reel_id = Column(String(255))
+    credential_binding = Column(String(64))
+    content_binding = Column(String(64))
+    upload_url = Column(String(512))
+    upload_started_at = Column(DateTime(timezone=True))
+    upload_attempts = Column(Integer, nullable=False, server_default=text("0"))
+    deadline_at = Column(DateTime(timezone=True))
+    uploaded_bytes = Column(BigInteger, nullable=False, server_default=text("0"))
+    attempt_count = Column(Integer, nullable=False, server_default=text("0"))
+    generation = Column(BigInteger, nullable=False, server_default=text("0"))
+    lease_owner = Column(String(128))
+    lease_expires_at = Column(DateTime(timezone=True))
+    due_at = Column(DateTime(timezone=True), server_default=func.now())
+    publish_started_at = Column(DateTime(timezone=True))
+    published_at = Column(DateTime(timezone=True))
+    permalink = Column(String(2048))
+    error_code = Column(String(64))
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
 
 class FacebookVideoJob(Base):
@@ -962,6 +1150,27 @@ class FacebookRetryRecoveryRecord(Base):
     operator_name = Column(String(255), nullable=False)
 
 
+class FacebookImageReconciliationAudit(Base):
+    __tablename__ = "facebook_image_reconciliation_audit"
+    __table_args__ = (
+        UniqueConstraint("post_id", "facebook_post_id", name="uq_fb_image_reconcile_post_remote"),
+        Index("ix_fb_image_reconcile_post_id", "post_id"),
+    )
+
+    id = Column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    post_id = Column(Integer, ForeignKey("posts.id", ondelete="RESTRICT"), nullable=False)
+    publishing_group_id = Column(Uuid(as_uuid=False), ForeignKey("publishing_groups.id", ondelete="RESTRICT"), nullable=False)
+    facebook_post_id = Column(String(255), nullable=False)
+    facebook_photo_id = Column(String(255), nullable=False)
+    permalink = Column(String(2048), nullable=False)
+    caption = Column(Text, nullable=False)
+    published_at = Column(DateTime(timezone=True), nullable=False)
+    evidence_hash = Column(String(64), nullable=False)
+    operator_label = Column(String(255), nullable=False)
+    database_operator = Column(String(255), nullable=False)
+    reconciled_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), server_default=func.current_timestamp())
+
+
 class BackendSessionRecord(Base):
     __tablename__ = "backend_sessions"
     __table_args__ = (
@@ -982,3 +1191,128 @@ class BackendSessionRecord(Base):
     )
     expires_at = Column(DateTime(timezone=True), nullable=False)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+
+def _sync_constraints(prefix):
+    return (
+        ForeignKeyConstraint(
+            ["owner_user_id", "instagram_account_id"],
+            ["instagram_account_credentials.internal_user_id", "instagram_account_credentials.instagram_user_id"],
+            name=f"fk_{prefix}_instagram", ondelete="RESTRICT", onupdate="RESTRICT"),
+        ForeignKeyConstraint(
+            ["owner_user_id", "facebook_page_id"],
+            ["facebook_page_credentials.internal_user_id", "facebook_page_credentials.page_id"],
+            name=f"fk_{prefix}_page", ondelete="RESTRICT", onupdate="RESTRICT"),
+        CheckConstraint(
+            "claim_generation >= 0 AND ((lease_owner IS NULL AND claimed_at IS NULL AND lease_expires_at IS NULL) "
+            "OR (lease_owner IS NOT NULL AND length(trim(lease_owner)) > 0 AND claimed_at IS NOT NULL "
+            "AND lease_expires_at IS NOT NULL AND lease_expires_at > claimed_at AND claim_generation > 0))",
+            name=f"ck_{prefix}_lease"),
+    )
+
+
+class InstagramAutoSyncSettings(Base):
+    __tablename__ = "instagram_auto_sync_settings"
+    __table_args__ = (
+        *_sync_constraints("ig_sync"),
+        CheckConstraint("enabled = native_sharing_disabled_confirmed", name="ck_ig_sync_confirmation"),
+        CheckConstraint("sync_photos OR sync_videos OR sync_reels", name="ck_ig_sync_preferences"),
+        CheckConstraint(
+            "(enabled AND activated_at IS NOT NULL AND next_poll_at IS NOT NULL AND next_poll_at >= activated_at) "
+            "OR (NOT enabled AND activated_at IS NULL AND next_poll_at IS NULL AND lease_owner IS NULL)",
+            name="ck_ig_sync_activation"),
+        CheckConstraint("poll_failures >= 0", name="ck_ig_sync_failures"),
+        Index("ix_ig_sync_poll", "next_poll_at", postgresql_where=text("enabled")),
+    )
+
+    owner_user_id = Column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), primary_key=True)
+    instagram_account_id = Column(String(255), nullable=False)
+    facebook_page_id = Column(String(255), nullable=False)
+    enabled = Column(Boolean, nullable=False, server_default=text("false"))
+    sync_photos = Column(Boolean, nullable=False, server_default=text("true"))
+    native_sharing_disabled_confirmed = Column(Boolean, nullable=False, server_default=text("false"))
+    next_work_at = Column(DateTime(timezone=True))
+    sync_videos = Column(Boolean, nullable=False, server_default=text("true"))
+    sync_reels = Column(Boolean, nullable=False, server_default=text("true"))
+    include_caption = Column(Boolean, nullable=False, server_default=text("true"))
+    activated_at = Column(DateTime(timezone=True))
+    last_polled_at = Column(DateTime(timezone=True))
+    next_poll_at = Column(DateTime(timezone=True))
+    rate_limited_until = Column(DateTime(timezone=True))
+    poll_failures = Column(Integer, nullable=False, server_default=text("0"))
+    claim_generation = Column(BigInteger, nullable=False, server_default=text("0"))
+    lease_owner = Column(String(64))
+    claimed_at = Column(DateTime(timezone=True))
+    lease_expires_at = Column(DateTime(timezone=True))
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class InstagramAutoSyncItem(Base):
+    __tablename__ = "instagram_auto_sync_items"
+    __table_args__ = (
+        *_sync_constraints("ig_sync_item"),
+        UniqueConstraint("instagram_account_id", "instagram_media_id", "facebook_page_id",
+                         name="uq_ig_sync_source_page"),
+        UniqueConstraint("publishing_group_id", name="uq_ig_sync_group"),
+        ForeignKeyConstraint(
+            ["media_asset_id", "owner_user_id", "media_type"],
+            ["media_assets.id", "media_assets.owner_user_id", "media_assets.media_type"],
+            name="fk_ig_sync_asset", ondelete="RESTRICT", onupdate="RESTRICT"),
+        ForeignKeyConstraint(
+            ["publishing_group_id", "owner_user_id", "media_asset_id", "media_type"],
+            ["publishing_groups.id", "publishing_groups.owner_user_id",
+             "publishing_groups.media_asset_id", "publishing_groups.media_type"],
+            name="fk_ig_sync_group_asset", ondelete="RESTRICT", onupdate="RESTRICT"),
+        CheckConstraint("status NOT IN ('imported','submitted','published') OR media_asset_id IS NOT NULL",
+                        name="ck_ig_sync_import"),
+        ForeignKeyConstraint(
+            ["publishing_group_id", "owner_user_id", "facebook_page_id", "media_type"],
+            ["publishing_destinations.group_id", "publishing_destinations.owner_user_id",
+             "publishing_destinations.facebook_page_id", "publishing_destinations.media_type"],
+            name="fk_ig_sync_destination", ondelete="RESTRICT", onupdate="RESTRICT"),
+        CheckConstraint("length(trim(instagram_media_id)) > 0 AND media_type IN ('image','video','reel')",
+                        name="ck_ig_sync_source"),
+        CheckConstraint("published_at > activated_at", name="ck_ig_sync_after_activation"),
+        CheckConstraint("status IN ('pending','deferred','claimed','retry_wait','imported','submitted','published','skipped','failed')",
+                        name="ck_ig_sync_status"),
+        CheckConstraint("(status = 'claimed') = (lease_owner IS NOT NULL)", name="ck_ig_sync_claim"),
+        CheckConstraint("attempt_count BETWEEN 0 AND 3 AND (status <> 'pending' OR attempt_count = 0) "
+                        "AND (status <> 'claimed' OR attempt_count > 0) "
+                        "AND (status = 'retry_wait') = (next_retry_at IS NOT NULL) "
+                        "AND (status <> 'retry_wait' OR attempt_count BETWEEN 1 AND 2)",
+                        name="ck_ig_sync_retry"),
+        CheckConstraint("(status IN ('submitted','published') AND publishing_group_id IS NOT NULL) "
+                        "OR (status NOT IN ('submitted','published') AND publishing_group_id IS NULL) "
+                        "OR status = 'failed'", name="ck_ig_sync_submission"),
+        Index("ix_ig_sync_history", "owner_user_id", "created_at", "id"),
+        Index("ix_ig_sync_handoff", "owner_user_id", "status", "dispatch_after"),
+        CheckConstraint("dispatch_attempts BETWEEN 0 AND 3 AND (dispatch_after IS NULL OR status = 'imported')",
+                        name="ck_ig_sync_dispatch"),
+        Index("ix_ig_sync_retry", "status", "next_retry_at"),
+        Index("ix_ig_sync_lease", "lease_expires_at", postgresql_where=text("status = 'claimed'")),
+    )
+
+    id = Column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    owner_user_id = Column(String(36), ForeignKey("instagram_auto_sync_settings.owner_user_id",
+                                                ondelete="RESTRICT"), nullable=False)
+    instagram_account_id = Column(String(255), nullable=False)
+    facebook_page_id = Column(String(255), nullable=False)
+    instagram_media_id = Column(String(255), nullable=False)
+    media_asset_id = Column(Uuid(as_uuid=False))
+    caption = Column(Text, nullable=False, server_default=text("''"))
+    reason = Column(String(64))
+    dispatch_after = Column(DateTime(timezone=True))
+    dispatch_attempts = Column(Integer, nullable=False, server_default=text("0"))
+    media_type = Column(String(16), nullable=False)
+    activated_at = Column(DateTime(timezone=True), nullable=False)
+    published_at = Column(DateTime(timezone=True), nullable=False)
+    publishing_group_id = Column(Uuid(as_uuid=False))
+    status = Column(String(16), nullable=False, server_default=text("'pending'"))
+    attempt_count = Column(Integer, nullable=False, server_default=text("0"))
+    next_retry_at = Column(DateTime(timezone=True))
+    claim_generation = Column(BigInteger, nullable=False, server_default=text("0"))
+    lease_owner = Column(String(64))
+    claimed_at = Column(DateTime(timezone=True))
+    lease_expires_at = Column(DateTime(timezone=True))
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())

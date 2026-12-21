@@ -58,7 +58,8 @@ def _checked_connection():
                            SELECT FROM pg_roles r
                            WHERE pg_has_role(current_user, r.oid, 'MEMBER')
                            AND (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole
-                                OR r.rolreplication OR r.rolbypassrls OR r.rolname LIKE 'pg_%')
+                                OR r.rolreplication OR r.rolbypassrls OR r.rolname LIKE 'pg_%'
+                                OR has_database_privilege(r.oid, 'Social media', 'CONNECT'))
                        )
             """).fetchone()
             if row != (DATABASE, ROLE, ROLE, HOST, 5432, True):
@@ -70,6 +71,10 @@ def _checked_connection():
 
 
 class InstagramPostgresFixture:
+    @classmethod
+    def create_tables(cls, conn, metadata):
+        metadata.create_all(conn)
+
     @classmethod
     def setUpClass(cls):
         # Import the application only after installing the runner's isolation.
@@ -90,9 +95,11 @@ class InstagramPostgresFixture:
         )
         cls.addClassCleanup(cls.engine.dispose)
         scoped = cls.engine.execution_options(schema_translate_map={None: cls.schema})
+        cls.cleanup_status = "NOT VERIFIED (schema setup)"
         with scoped.begin() as conn:
             conn.execute(CreateSchema(cls.schema))
-            Base.metadata.create_all(conn)
+            cls.create_tables(conn, Base.metadata)
+        cls.cleanup_status = "FAIL (removal or absence check incomplete)"
         cls.addClassCleanup(cls.drop_schema)
         # Match database.SessionLocal: expired ORM reads can start a new transaction.
         cls.session = sessionmaker(bind=scoped, autoflush=False)
@@ -106,6 +113,7 @@ class InstagramPostgresFixture:
                 "SELECT 1 FROM pg_namespace WHERE nspname = %s", (cls.schema,)
             ).first():
                 raise RuntimeError("Test schema cleanup failed.")
+        cls.cleanup_status = "PASS (disposable schema verified absent)"
 
 
 @unittest.skipUnless(os.getenv("RUN_INSTAGRAM_PUBLISHING_POSTGRES_TESTS") == "1",

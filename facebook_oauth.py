@@ -20,6 +20,7 @@ from facebook_publishing import SUPPORTED_GRAPH_API_VERSIONS
 META_GRAPH_BASE_URL = "https://graph.facebook.com"
 META_LOGIN_BASE_URL = "https://www.facebook.com"
 OAUTH_TIMEOUT_SECONDS = 10
+MAX_FACEBOOK_OAUTH_RESPONSE_BYTES = 65_536
 OAUTH_STATE_TTL_SECONDS = 600
 BACKEND_SESSION_TTL_SECONDS = 3600
 FACEBOOK_PAGE_ACCOUNTS_PAGE_SIZE = 100
@@ -488,7 +489,15 @@ def begin_facebook_login() -> tuple[str, str]:
 
 def _read_json_response(response) -> dict:
     try:
-        payload = json.loads(response.read().decode("utf-8"))
+        body = bytearray()
+        while len(body) <= MAX_FACEBOOK_OAUTH_RESPONSE_BYTES:
+            chunk = response.read(min(8192, MAX_FACEBOOK_OAUTH_RESPONSE_BYTES + 1 - len(body)))
+            if not chunk:
+                break
+            body.extend(chunk)
+        if len(body) > MAX_FACEBOOK_OAUTH_RESPONSE_BYTES:
+            raise FacebookOAuthError("Facebook returned an oversized authentication response.", 502)
+        payload = json.loads(bytes(body).decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise FacebookOAuthError(
             "Facebook returned an unreadable authentication response."

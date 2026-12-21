@@ -262,6 +262,24 @@ class FacebookVideoSubmissionTests(unittest.TestCase):
             opener_factory,
         )
 
+    def test_submit_releases_authorization_transaction_before_http(self):
+        authorization = self._commit_marker_and_get_authorization()
+        opener = Mock()
+        sessions = []
+
+        def lookup(db, *args):
+            sessions.append(db)
+            return PAGE_TOKEN
+
+        def request(*args, **kwargs):
+            self.assertTrue(sessions)
+            self.assertFalse(any(db.in_transaction() for db in sessions))
+            return FakeResponse({"id": "page-video-id"})
+
+        opener.open.side_effect = request
+        self._run_submission(authorization, opener, token_lookup=lookup)
+        opener.open.assert_called_once()
+
     def test_success_uses_owner_page_and_signed_internal_delivery_url(self):
         authorization = self._commit_marker_and_get_authorization()
         opener = Mock()

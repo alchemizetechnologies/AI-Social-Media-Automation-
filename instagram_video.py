@@ -23,6 +23,7 @@ from instagram_business_credentials import get_instagram_publishing_token, insta
 from instagram_credentials import InstagramCredentialError
 from media_storage import MAX_REEL_BYTES, MAX_VIDEO_BYTES, MediaStorageConfigurationError, _public_media_base_url
 from models import InstagramVideoJob as Job, MediaAsset, Post
+from publishing import is_managed
 
 
 DELIVERY_PATH = "/media/instagram-video/deliver.mp4"
@@ -108,6 +109,14 @@ def enqueue(db, owner, post_id):
     job = db.scalar(select(Job).filter_by(post_id=post_id, owner_user_id=owner).with_for_update())
     post = db.scalar(select(Post).filter_by(id=post_id, owner_user_id=owner).with_for_update())
     if post is None:
+        raise VideoError("post_not_found")
+    if is_managed(db, post_id):
+        raise VideoError("managed_by_publishing_group")
+    return prepare_job(db, post, owner, job)
+
+
+def prepare_job(db, post, owner, job=None):
+    if not owner or post.owner_user_id != owner:
         raise VideoError("post_not_found")
     if post.instagram_publish_started_at is not None or post.instagram_media_id is not None:
         raise VideoError("publish_already_attempted")

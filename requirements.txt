@@ -8,3 +8,4 @@ uvicorn==0.54.0
 PyJWT[crypto]>=2.10,<3
 python-multipart>=0.0.20,<1
 httpx2
+psutil>=7.0,<8

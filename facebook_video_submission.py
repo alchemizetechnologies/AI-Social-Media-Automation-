@@ -1,7 +1,9 @@
 import http.client
 import json
+import logging
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
@@ -35,6 +37,22 @@ from models import FacebookVideoJob, Post
 _AUTHORIZATION_ISSUER = object()
 _CAPABILITY_PATTERN = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\Z")
 _MAX_RESPONSE_BYTES = 64 * 1024
+log = logging.getLogger(__name__)
+
+
+def _transport_category(exc: BaseException) -> str:
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, TimeoutError):
+            return "timeout"
+        return "url_error"
+    if isinstance(exc, http.client.HTTPException):
+        return "http_protocol"
+    if isinstance(exc, OSError):
+        return "os_error"
+    return "transport_error"
 
 
 class FacebookVideoSubmissionAuthorizationError(RuntimeError):
@@ -207,6 +225,7 @@ def _submit_request(
         method="POST",
     )
     opener = build_opener(_RejectRedirects())
+    started = time.monotonic()
     try:
         with opener.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             status = response.status
@@ -214,11 +233,24 @@ def _submit_request(
     except HTTPError as exc:
         status = exc.code
         exc.close()
+        log.warning(
+            "Facebook video submission HTTP failure class=%s category=http_error "
+            "host=%s graph_api_version=%s duration_ms=%d status=%s",
+            type(exc).__name__, urlsplit(endpoint).hostname or "unknown",
+            graph_api_version, round((time.monotonic() - started) * 1000), status,
+        )
         raise FacebookVideoSubmissionError(
             "meta_http_rejected" if 400 <= status < 500 else "meta_http_uncertain",
             uncertain=not 400 <= status < 500,
         ) from None
-    except (URLError, TimeoutError, OSError, http.client.HTTPException):
+    except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        log.warning(
+            "Facebook video submission transport failure class=%s category=%s "
+            "host=%s graph_api_version=%s duration_ms=%d status=unavailable",
+            type(exc).__name__, _transport_category(exc),
+            urlsplit(endpoint).hostname or "unknown", graph_api_version,
+            round((time.monotonic() - started) * 1000),
+        )
         raise FacebookVideoSubmissionError(
             "meta_transport_uncertain",
             uncertain=True,
@@ -365,6 +397,9 @@ def submit_authorized_facebook_video(
                 uncertain=True,
             )
         description = post.caption or ""
+        # The external request marker has already been committed. Release
+        # the authorization row lock before Meta calls back for delivery.
+        db.rollback()
         result = _submit_request(
             page_id=authorization.facebook_page_id,
             access_token=access_token,

@@ -49,9 +49,14 @@ class FakeResponse:
 
     def __init__(self, payload):
         self.payload = json.dumps(payload).encode("utf-8")
+        self.offset = 0
 
-    def read(self):
-        return self.payload
+    def read(self, size=-1):
+        if size < 0:
+            size = len(self.payload) - self.offset
+        result = self.payload[self.offset:self.offset + size]
+        self.offset += len(result)
+        return result
 
     def __enter__(self):
         return self

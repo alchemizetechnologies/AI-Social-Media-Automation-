@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -36,6 +37,8 @@ from sqlalchemy.orm import Session
 from authentication import AuthenticatedUser, get_current_user
 from database import SessionLocal
 import instagram_video as ig_video
+import publishing
+import instagram_auto_sync as auto_sync
 from facebook_credentials import (
     FacebookCredentialError,
     disconnect_facebook_page_credential,
@@ -161,9 +164,14 @@ from media_storage import (
     public_media_url,
     save_uploaded_media,
 )
+from media_quota import enforce_media_storage_quota, lock_media_owner
+from media_resource_limits import media_inspection_slot
+from rate_limiting import client_limit, user_limit
+from request_security import RequestBodyLimitMiddleware
 from models import (
     BackendSessionRecord,
     FacebookPageCredential,
+    FacebookReelJob,
     FacebookVideoJob,
     InstagramAccountCredential,
     InstagramBusinessConnection,
@@ -172,15 +180,23 @@ from models import (
     Post,
 )
 from schma import (
+    AutoSyncHistory,
+    AutoSyncEnableRequest,
+    AutoSyncSettingsRequest,
+    AutoSyncSettingsResponse,
     FacebookPageTargetUpdate,
     InstagramAccountConnectionResponse,
     InstagramConnectionStartResponse,
     InstagramConnectionsResponse,
     PostCreate,
+    PublishingRequest,
+    PublishingRetry,
+    PublishingSchedule,
 )
 
 app = FastAPI(docs_url=None)
 app.add_middleware(FacebookVideoCapabilityLogRedactionMiddleware)
+app.add_middleware(RequestBodyLimitMiddleware)
 logger = logging.getLogger(__name__)
 
 
@@ -392,7 +408,7 @@ def _utc_isoformat(value: datetime | None) -> str | None:
     return value.isoformat()
 
 
-def _post_response(post: Post) -> dict[str, object]:
+def _post_response(post: Post, facebook_reel_id: str | None = None) -> dict[str, object]:
     media_url = _media_url(post)
     return {
         "post_id": post.id,
@@ -409,6 +425,7 @@ def _post_response(post: Post) -> dict[str, object]:
         "instagram_media_id": post.instagram_media_id,
         "instagram_permalink": post.instagram_permalink,
         "facebook_post_id": post.facebook_post_id,
+        "facebook_reel_id": facebook_reel_id,
         "facebook_permalink": post.facebook_permalink,
         "facebook_page_id": post.facebook_page_id,
         "instagram_account_id": post.instagram_account_id,
@@ -468,6 +485,12 @@ def _media_asset_response(asset: MediaAsset) -> dict[str, object]:
 def _require_post_owner(post: Post, user: AuthenticatedUser) -> None:
     if not user.internal_user_id or post.owner_user_id != user.internal_user_id:
         raise HTTPException(status_code=404, detail="Post not found.")
+
+
+def _require_manual_post(db: Session, post: Post, user: AuthenticatedUser) -> None:
+    _require_post_owner(post, user)
+    if publishing.is_managed(db, post.id):
+        raise HTTPException(status_code=409, detail="Manage this post through its publishing group.")
 
 
 def _require_internal_user_id(user: AuthenticatedUser) -> str:
@@ -735,7 +758,7 @@ def home():
     return {"message": "Social Media Backend Running"}
 
 
-@app.get("/auth/facebook/login")
+@app.get("/auth/facebook/login", dependencies=[Depends(client_limit("oauth"))])
 def facebook_login():
     try:
         authorization_url, state = begin_facebook_login()
@@ -756,7 +779,7 @@ def facebook_login():
     return response
 
 
-@app.get("/auth/facebook/callback")
+@app.get("/auth/facebook/callback", dependencies=[Depends(client_limit("oauth"))])
 def facebook_callback(request: Request, db: Session = Depends(get_db)):
     try:
         profile = complete_facebook_login(
@@ -834,7 +857,7 @@ def facebook_callback(request: Request, db: Session = Depends(get_db)):
     return response
 
 
-@app.post("/auth/logout")
+@app.post("/auth/logout", dependencies=[Depends(user_limit("oauth"))])
 def logout(
     request: Request,
     db: Session = Depends(get_db),
@@ -907,6 +930,7 @@ def logout(
 @app.post(
     "/integrations/facebook/connect",
     response_model=FacebookConnectionStartResponse,
+    dependencies=[Depends(user_limit("oauth"))],
 )
 def start_facebook_page_connection(
     db: Session = Depends(get_db),
@@ -975,6 +999,7 @@ def start_facebook_page_connection(
         410: {"description": "The connection flow is expired or unavailable."},
         503: {"description": "The connection flow could not be verified."},
     },
+    dependencies=[Depends(user_limit("oauth"))],
 )
 def continue_facebook_page_connection(
     request: Request,
@@ -1025,7 +1050,7 @@ def continue_facebook_page_connection(
     return response
 
 
-@app.get("/integrations/facebook/callback")
+@app.get("/integrations/facebook/callback", dependencies=[Depends(user_limit("oauth"))])
 def facebook_page_connection_callback(
     request: Request,
     db: Session = Depends(get_db),
@@ -1141,7 +1166,7 @@ def facebook_page_connection_callback(
     )
 
 
-@app.get("/integrations/facebook/pages/available")
+@app.get("/integrations/facebook/pages/available", dependencies=[Depends(user_limit("oauth"))])
 def get_available_facebook_pages(
     request: Request,
     db: Session = Depends(get_db),
@@ -1211,6 +1236,7 @@ def get_available_facebook_pages(
 @app.post(
     "/integrations/facebook/pages/diagnostics",
     response_model=FacebookPageConnectionDiagnosticsResponse,
+    dependencies=[Depends(user_limit("oauth"))],
 )
 def diagnose_facebook_page_connection(
     request: Request,
@@ -1274,7 +1300,7 @@ def diagnose_facebook_page_connection(
     return _facebook_connection_response(response_model.model_dump())
 
 
-@app.post("/integrations/facebook/connections")
+@app.post("/integrations/facebook/connections", dependencies=[Depends(user_limit("oauth"))])
 def connect_facebook_pages(
     selection: FacebookPageSelection,
     request: Request,
@@ -1411,7 +1437,7 @@ def connect_facebook_pages(
     )
 
 
-@app.get("/integrations/facebook/connections")
+@app.get("/integrations/facebook/connections", dependencies=[Depends(user_limit("oauth"))])
 def get_facebook_connections(
     db: Session = Depends(get_db),
     current_user: AuthenticatedUser = Depends(get_current_user),
@@ -1442,7 +1468,7 @@ def get_facebook_connections(
     return response
 
 
-@app.delete("/integrations/facebook/connections/{page_id}")
+@app.delete("/integrations/facebook/connections/{page_id}", dependencies=[Depends(user_limit("oauth"))])
 def disconnect_facebook_page(
     page_id: str,
     db: Session = Depends(get_db),
@@ -1473,6 +1499,7 @@ def disconnect_facebook_page(
 @app.post(
     "/integrations/instagram/connect",
     response_model=InstagramConnectionStartResponse,
+    dependencies=[Depends(user_limit("oauth"))],
 )
 def start_instagram_connection(
     db: Session = Depends(get_db),
@@ -1544,6 +1571,7 @@ def start_instagram_connection(
         410: {"description": "The connection flow is expired or unavailable."},
         503: {"description": "The connection flow could not be verified."},
     },
+    dependencies=[Depends(user_limit("oauth"))],
 )
 def continue_instagram_connection(
     request: Request,
@@ -1596,7 +1624,7 @@ def continue_instagram_connection(
     return response
 
 
-@app.get("/integrations/instagram/callback")
+@app.get("/integrations/instagram/callback", dependencies=[Depends(user_limit("oauth"))])
 def instagram_connection_callback(
     request: Request,
     db: Session = Depends(get_db),
@@ -1823,6 +1851,7 @@ def instagram_connection_callback(
 @app.get(
     "/integrations/instagram/connections",
     response_model=InstagramConnectionsResponse,
+    dependencies=[Depends(user_limit("oauth"))],
 )
 def get_instagram_connections(
     db: Session = Depends(get_db),
@@ -1940,7 +1969,7 @@ def get_instagram_connections(
     )
 
 
-@app.delete("/integrations/instagram/connections/{account_id}")
+@app.delete("/integrations/instagram/connections/{account_id}", dependencies=[Depends(user_limit("oauth"))])
 def disconnect_instagram_account(
     account_id: str,
     db: Session = Depends(get_db),
@@ -2002,7 +2031,8 @@ def disconnect_instagram_account(
 
 
 @app.delete(
-    "/integrations/instagram/business-connections/{business_connection_id}"
+    "/integrations/instagram/business-connections/{business_connection_id}",
+    dependencies=[Depends(user_limit("oauth"))],
 )
 def disconnect_instagram_business(
     business_connection_id: str,
@@ -2039,12 +2069,7 @@ def disconnect_instagram_business(
     return _instagram_connection_response({"disconnected": True})
 
 
-@app.post("/posts/create")
-def create_post(
-    post: PostCreate,
-    db: Session = Depends(get_db),
-    current_user: AuthenticatedUser = Depends(get_current_user),
-):
+def _prepare_post(post: PostCreate, db: Session, current_user: AuthenticatedUser) -> Post:
     provided_media_url = post.media_url or post.image_url
     if not provided_media_url and post.media_asset_id is None:
         raise HTTPException(status_code=422, detail="A media URL is required.")
@@ -2064,6 +2089,9 @@ def create_post(
                 status_code=422,
                 detail="The media type does not match the selected media asset.",
             )
+        if post.platform == "facebook" and post.media_type == "reel":
+            from reel_compatibility import validate_reel_asset
+            validate_reel_asset(media_asset, internal_user_id)
         try:
             media_url = public_media_url(media_asset.storage_key)
         except MediaStorageConfigurationError as exc:
@@ -2116,7 +2144,7 @@ def create_post(
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
     now = datetime.now(timezone.utc)
-    new_post = Post(
+    return Post(
         caption=post.caption,
         image_url=media_url if media_url and len(media_url) <= 500 else None,
         media_url=media_url,
@@ -2134,6 +2162,14 @@ def create_post(
         facebook_status="pending",
     )
 
+
+@app.post("/posts/create", dependencies=[Depends(user_limit("publishing")), Depends(user_limit("media_inspection"))])
+def create_post(
+    post: PostCreate,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    new_post = _prepare_post(post, db, current_user)
     db.add(new_post)
     _commit_or_raise(db, "The post could not be saved.")
     try:
@@ -2150,7 +2186,115 @@ def create_post(
     }
 
 
-@app.put("/posts/{post_id}/facebook-target")
+@contextmanager
+def _publishing_request(db, user):
+    try:
+        yield _require_internal_user_id(user)
+    except HTTPException:
+        db.rollback()
+        raise
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(503, "Publishing storage unavailable. Check history before retrying.") from None
+
+
+@app.get("/instagram/auto-sync/settings", response_model=AutoSyncSettingsResponse)
+def instagram_sync_settings(db: Session = Depends(get_db),
+                            current_user: AuthenticatedUser = Depends(get_current_user)):
+    with _publishing_request(db, current_user) as owner:
+        return auto_sync.settings(db, owner)
+
+
+@app.put("/instagram/auto-sync/settings", response_model=AutoSyncSettingsResponse,
+         dependencies=[Depends(user_limit("publishing"))])
+def configure_instagram_sync(request: AutoSyncSettingsRequest, db: Session = Depends(get_db),
+                             current_user: AuthenticatedUser = Depends(get_current_user)):
+    with _publishing_request(db, current_user) as owner:
+        return auto_sync.configure(db, owner, request)
+
+
+@app.post("/instagram/auto-sync/enable", response_model=AutoSyncSettingsResponse,
+          dependencies=[Depends(user_limit("publishing"))])
+def enable_instagram_sync(request: AutoSyncEnableRequest, db: Session = Depends(get_db),
+                          current_user: AuthenticatedUser = Depends(get_current_user)):
+    with _publishing_request(db, current_user) as owner:
+        return auto_sync.set_enabled(db, owner, True, native_sharing_disabled=request.native_sharing_disabled)
+
+
+@app.post("/instagram/auto-sync/disable", response_model=AutoSyncSettingsResponse,
+          dependencies=[Depends(user_limit("publishing"))])
+def disable_instagram_sync(db: Session = Depends(get_db),
+                           current_user: AuthenticatedUser = Depends(get_current_user)):
+    with _publishing_request(db, current_user) as owner:
+        return auto_sync.set_enabled(db, owner, False)
+
+
+@app.get("/instagram/auto-sync/history", response_model=AutoSyncHistory)
+def instagram_sync_history(page: int = Query(1, ge=1, le=2147483647),
+                           page_size: int = Query(20, ge=1, le=100),
+                           db: Session = Depends(get_db),
+                           current_user: AuthenticatedUser = Depends(get_current_user)):
+    with _publishing_request(db, current_user) as owner:
+        return auto_sync.history(db, owner, page, page_size)
+
+
+@app.post("/publishing/create", dependencies=[Depends(user_limit("publishing")),
+                                                 Depends(user_limit("media_inspection"))])
+def create_publishing_group(
+    request: PublishingRequest,
+    idempotency_key: str = Header(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$"),
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    with _publishing_request(db, current_user):
+        return publishing.create(db, current_user, request, idempotency_key, _prepare_post)
+
+
+@app.get("/publishing/history")
+def publishing_history(
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db), current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    with _publishing_request(db, current_user) as owner:
+        return publishing.history(db, owner, page, page_size)
+
+
+@app.get("/publishing/{id}")
+def publishing_detail(id: UUID, db: Session = Depends(get_db),
+                      current_user: AuthenticatedUser = Depends(get_current_user)):
+    with _publishing_request(db, current_user) as owner:
+        return publishing.detail(db, owner, str(id))
+
+
+@app.put("/publishing/{id}", dependencies=[Depends(user_limit("publishing"))])
+def edit_publishing_group(id: UUID, request: PublishingRequest, db: Session = Depends(get_db),
+                          current_user: AuthenticatedUser = Depends(get_current_user)):
+    with _publishing_request(db, current_user):
+        return publishing.edit(db, current_user, str(id), request, _prepare_post)
+
+
+@app.patch("/publishing/{id}/reschedule", dependencies=[Depends(user_limit("publishing"))])
+def reschedule_publishing_group(id: UUID, request: PublishingSchedule, db: Session = Depends(get_db),
+                                current_user: AuthenticatedUser = Depends(get_current_user)):
+    with _publishing_request(db, current_user) as owner:
+        return publishing.reschedule(db, owner, str(id), request)
+
+
+@app.post("/publishing/{id}/retry", dependencies=[Depends(user_limit("publishing"))])
+def retry_publishing_destination(id: UUID, request: PublishingRetry, db: Session = Depends(get_db),
+                                 current_user: AuthenticatedUser = Depends(get_current_user)):
+    with _publishing_request(db, current_user) as owner:
+        return publishing.retry(db, owner, str(id), str(request.destination_id))
+
+
+@app.post("/publishing/{id}/cancel", dependencies=[Depends(user_limit("publishing"))])
+def cancel_publishing_group(id: UUID, db: Session = Depends(get_db),
+                            current_user: AuthenticatedUser = Depends(get_current_user)):
+    with _publishing_request(db, current_user) as owner:
+        return publishing.cancel(db, owner, str(id))
+
+
+@app.put("/posts/{post_id}/facebook-target", dependencies=[Depends(user_limit("publishing"))])
 def assign_facebook_page_target(
     post_id: int,
     target: FacebookPageTargetUpdate,
@@ -2161,7 +2305,7 @@ def assign_facebook_page_target(
     post = db.get(Post, post_id)
     if post is None:
         raise HTTPException(status_code=404, detail="Post not found.")
-    _require_post_owner(post, current_user)
+    _require_manual_post(db, post, current_user)
 
     if (post.platform or "").casefold() not in {"facebook", "instagram"}:
         raise HTTPException(
@@ -2244,7 +2388,7 @@ def assign_facebook_page_target(
     }
 
 
-@app.post("/media/upload")
+@app.post("/media/upload", dependencies=[Depends(user_limit("upload"))])
 def upload_media(
     file: UploadFile = File(...),
     media_type: str | None = Form(default=None),
@@ -2254,7 +2398,31 @@ def upload_media(
     internal_user_id = _require_internal_user_id(current_user)
     saved_media = None
     try:
+        lock_media_owner(db, internal_user_id)
         saved_media = save_uploaded_media(file, media_type)
+        enforce_media_storage_quota(db, internal_user_id, int(saved_media["size_bytes"]))
+    except HTTPException:
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            pass
+        if saved_media is not None:
+            try:
+                delete_uploaded_media(str(saved_media["filename"]))
+            except MediaUploadError:
+                raise HTTPException(503, "The quota-rejected upload could not be removed.") from None
+        raise
+    except SQLAlchemyError:
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            pass
+        if saved_media is not None:
+            try:
+                delete_uploaded_media(str(saved_media["filename"]))
+            except MediaUploadError:
+                raise HTTPException(503, "Media metadata failed and the upload could not be removed.") from None
+        raise HTTPException(503, "Media quota could not be verified.") from None
     except MediaStorageConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     except MediaUploadError as exc:
@@ -2428,7 +2596,8 @@ def _verified_video_http_response(
     request: Request,
 ) -> Response:
     try:
-        snapshot = open_verified_video_snapshot(asset)
+        with media_inspection_slot():
+            snapshot = open_verified_video_snapshot(asset)
     except VideoSnapshotCapacityError:
         raise HTTPException(
             status_code=429,
@@ -2606,8 +2775,13 @@ def _list_user_posts(
         .limit(page_size)
         .all()
     )
+    reel_ids = {post.id for post in posts if post.platform == "facebook" and post.media_type == "reel"}
+    reel_map = {job.post_id: job.remote_reel_id for job in db.scalars(select(FacebookReelJob).where(
+        FacebookReelJob.owner_user_id == internal_user_id,
+        FacebookReelJob.post_id.in_(reel_ids),
+    ))} if reel_ids else {}
     return {
-        "items": [_post_response(post) for post in posts],
+        "items": [_post_response(post, reel_map.get(post.id)) for post in posts],
         "page": page,
         "page_size": page_size,
         "total": total,
@@ -2658,7 +2832,11 @@ def get_post_by_id(
     if post is None:
         raise HTTPException(status_code=404, detail="Post not found.")
     _require_post_owner(post, current_user)
-    return _post_response(post)
+    reel_id = db.scalar(select(FacebookReelJob.remote_reel_id).where(
+        FacebookReelJob.post_id == post.id,
+        FacebookReelJob.owner_user_id == current_user.internal_user_id,
+    ))
+    return _post_response(post, reel_id)
 
 
 @app.api_route(ig_video.DELIVERY_PATH, methods=["GET", "HEAD"], include_in_schema=False)
@@ -2673,7 +2851,8 @@ def deliver_instagram_video(request: Request, db: Session = Depends(get_db)):
     return _verified_video_http_response(asset, request)
 
 
-@app.post("/posts/{post_id}/publish/instagram/video", status_code=202)
+@app.post("/posts/{post_id}/publish/instagram/video", status_code=202,
+          dependencies=[Depends(user_limit("publishing")), Depends(user_limit("media_inspection"))])
 def queue_instagram_video(
     post_id: int,
     x_instagram_publish_key: str = Header(...),
@@ -2713,7 +2892,8 @@ def instagram_video_status(
         raise HTTPException(status_code=404, detail="Instagram video job not found.") from None
 
 
-@app.post("/posts/{post_id}/publish/instagram")
+@app.post("/posts/{post_id}/publish/instagram",
+          dependencies=[Depends(user_limit("publishing")), Depends(user_limit("media_inspection"))])
 def publish_instagram_post(
     post_id: int,
     db: Session = Depends(get_db),
@@ -2739,7 +2919,14 @@ def publish_instagram_post(
     post = db.get(Post, post_id)
     if post is None:
         raise HTTPException(status_code=404, detail="Post not found.")
-    _require_post_owner(post, current_user)
+    _require_manual_post(db, post, current_user)
+    return _publish_instagram_photo(db, post, _require_internal_user_id(current_user))
+
+
+def _publish_instagram_photo(db: Session, post: Post, internal_user_id: str):
+    if not internal_user_id or post.owner_user_id != internal_user_id:
+        raise HTTPException(404, "Post not found.")
+    post_id = post.id
     if (post.platform or "").casefold() != "instagram":
         raise HTTPException(
             status_code=409,
@@ -2751,7 +2938,6 @@ def publish_instagram_post(
             detail="Use POST /posts/{post_id}/publish/instagram/video for Instagram videos and Reels.",
         )
     _require_image_publishing_supported(post)
-    internal_user_id = _require_internal_user_id(current_user)
     account_id = post.instagram_account_id
     if not account_id:
         raise HTTPException(status_code=409, detail="No Instagram account selected for this post.")
@@ -3319,6 +3505,13 @@ def _publish_facebook_after_claim(
 
 
 def _cross_post_to_facebook(db: Session, post: Post) -> dict[str, object]:
+    if publishing.is_managed(db, post.id):
+        return {
+            "status": "not_attempted",
+            "message": "Publishing group destinations are managed independently.",
+            "facebook_post_id": None,
+            "permalink": None,
+        }
     if not post.owner_user_id:
         return {
             "status": "not_attempted",
@@ -3486,7 +3679,8 @@ def _cross_post_to_facebook(db: Session, post: Post) -> dict[str, object]:
     return result
 
 
-@app.post("/posts/{post_id}/publish/facebook")
+@app.post("/posts/{post_id}/publish/facebook",
+          dependencies=[Depends(user_limit("publishing")), Depends(user_limit("media_inspection"))])
 def publish_facebook_post(
     post_id: int,
     db: Session = Depends(get_db),
@@ -3512,7 +3706,14 @@ def publish_facebook_post(
     post = db.get(Post, post_id)
     if post is None:
         raise HTTPException(status_code=404, detail="Post not found.")
-    _require_post_owner(post, current_user)
+    _require_manual_post(db, post, current_user)
+    return _publish_facebook_photo(db, post, _require_internal_user_id(current_user))
+
+
+def _publish_facebook_photo(db: Session, post: Post, internal_user_id: str):
+    if not internal_user_id or post.owner_user_id != internal_user_id:
+        raise HTTPException(404, "Post not found.")
+    post_id = post.id
     if (post.platform or "").casefold() != "facebook":
         raise HTTPException(
             status_code=409,
@@ -3550,14 +3751,14 @@ def publish_facebook_post(
         .where(
             Post.id == post_id,
             Post.platform == post.platform,
-            Post.owner_user_id == _require_internal_user_id(current_user),
+            Post.owner_user_id == internal_user_id,
             Post.media_type == "image",
             Post.status == "pending",
             Post.facebook_page_id == page_id,
             Post.facebook_post_id.is_(None),
             Post.facebook_publish_started_at.is_(None),
             _active_facebook_page_connection_exists(
-                _require_internal_user_id(current_user),
+                internal_user_id,
                 page_id,
                 publish_started_at,
             ),
@@ -3623,12 +3824,15 @@ def publish_facebook_post(
             "No Facebook request was made.",
         ) from None
 
+    # Resolve expired attributes before closing the credential transaction.
+    caption = post.caption or ""
+    db.rollback()
     try:
         facebook_post_id = publish_page_photo(
             access_token,
             page_id,
             media_url,
-            post.caption or "",
+            caption,
             graph_api_version,
         )
     except FacebookTransportError as exc:
@@ -3759,65 +3963,9 @@ def publish_facebook_post(
     }
 
 
-@app.post(
-    "/posts/{post_id}/publish/facebook/video",
-    status_code=202,
-)
-def queue_facebook_video_post(
-    post_id: int,
-    db: Session = Depends(get_db),
-    x_facebook_publish_key: str = Header(
-        ...,
-        description="Separate Facebook publishing key configured for the project.",
-    ),
-    current_user: AuthenticatedUser = Depends(get_current_user),
-):
-    try:
-        expected_key = get_facebook_publish_api_key()
-    except FacebookConfigurationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
-    if not hmac.compare_digest(
-        expected_key.encode("utf-8"),
-        x_facebook_publish_key.encode("utf-8"),
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Valid Facebook publishing authorization is required.",
-        )
-
-    internal_user_id = _require_internal_user_id(current_user)
-    post = db.get(Post, post_id)
-    if post is None:
-        raise HTTPException(status_code=404, detail="Post not found.")
-    _require_post_owner(post, current_user)
-
-    try:
-        existing_job = db.scalar(
-            select(FacebookVideoJob)
-            .where(FacebookVideoJob.post_id == post_id)
-            .execution_options(populate_existing=True)
-        )
-    except SQLAlchemyError:
-        try:
-            db.rollback()
-        except SQLAlchemyError:
-            raise HTTPException(
-                status_code=503,
-                detail="Facebook video job state could not be inspected.",
-            ) from None
-        raise HTTPException(
-            status_code=503,
-            detail="Facebook video job state could not be inspected.",
-        ) from None
-
-    if existing_job is not None:
-        if existing_job.state in {"queued", "processing"}:
-            return _facebook_video_job_response(existing_job, post)
-        raise HTTPException(
-            status_code=409,
-            detail="A terminal Facebook video job already exists and cannot be reopened.",
-        )
-
+def _prepare_facebook_video_job(db, post, internal_user_id):
+    if not internal_user_id or post.owner_user_id != internal_user_id:
+        raise HTTPException(404, "Post not found.")
     if (post.platform or "").casefold() != "facebook":
         raise HTTPException(
             status_code=409,
@@ -3889,7 +4037,7 @@ def queue_facebook_video_post(
             detail="The post's Facebook Page connection does not match its owner.",
         )
 
-    job = FacebookVideoJob(
+    return FacebookVideoJob(
         post_id=post.id,
         owner_user_id=internal_user_id,
         facebook_page_id=post.facebook_page_id,
@@ -3899,6 +4047,68 @@ def queue_facebook_video_post(
         state="queued",
         phase="preflight",
     )
+
+
+@app.post(
+    "/posts/{post_id}/publish/facebook/video",
+    status_code=202,
+)
+def queue_facebook_video_post(
+    post_id: int,
+    db: Session = Depends(get_db),
+    x_facebook_publish_key: str = Header(
+        ...,
+        description="Separate Facebook publishing key configured for the project.",
+    ),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        expected_key = get_facebook_publish_api_key()
+    except FacebookConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    if not hmac.compare_digest(
+        expected_key.encode("utf-8"),
+        x_facebook_publish_key.encode("utf-8"),
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Valid Facebook publishing authorization is required.",
+        )
+
+    internal_user_id = _require_internal_user_id(current_user)
+    post = db.get(Post, post_id)
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    _require_manual_post(db, post, current_user)
+
+    try:
+        existing_job = db.scalar(
+            select(FacebookVideoJob)
+            .where(FacebookVideoJob.post_id == post_id)
+            .execution_options(populate_existing=True)
+        )
+    except SQLAlchemyError:
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            raise HTTPException(
+                status_code=503,
+                detail="Facebook video job state could not be inspected.",
+            ) from None
+        raise HTTPException(
+            status_code=503,
+            detail="Facebook video job state could not be inspected.",
+        ) from None
+
+    if existing_job is not None:
+        if existing_job.state in {"queued", "processing"}:
+            return _facebook_video_job_response(existing_job, post)
+        raise HTTPException(
+            status_code=409,
+            detail="A terminal Facebook video job already exists and cannot be reopened.",
+        )
+
+    job = _prepare_facebook_video_job(db, post, internal_user_id)
     db.add(job)
     try:
         db.commit()
@@ -4095,7 +4305,7 @@ app.mount(
 )
 
 
-@app.post("/posts/{post_id}/retry/facebook")
+@app.post("/posts/{post_id}/retry/facebook", dependencies=[Depends(user_limit("publishing"))])
 def retry_facebook_post(
     post_id: int,
     db: Session = Depends(get_db),
@@ -4121,7 +4331,7 @@ def retry_facebook_post(
     post = db.get(Post, post_id)
     if post is None:
         raise HTTPException(status_code=404, detail="Post not found.")
-    _require_post_owner(post, current_user)
+    _require_manual_post(db, post, current_user)
     if (post.platform or "").casefold() != "instagram":
         raise HTTPException(
             status_code=409,

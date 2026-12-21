@@ -41,6 +41,21 @@ FACEBOOK_VIDEO_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,255}\Z", re.ASCII)
 
 META_VIDEO_SUBMISSION_ENABLED = False
 META_VIDEO_POLLING_ENABLED = False
+
+
+def _feature_enabled(name: str, legacy_default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return legacy_default
+    return raw.strip().casefold() in {"1", "true", "yes", "on"}
+
+
+def meta_video_submission_enabled() -> bool:
+    return _feature_enabled("META_VIDEO_SUBMISSION_ENABLED", META_VIDEO_SUBMISSION_ENABLED)
+
+
+def meta_video_polling_enabled() -> bool:
+    return _feature_enabled("META_VIDEO_POLLING_ENABLED", META_VIDEO_POLLING_ENABLED)
 _TARGETED_EXECUTION_ISSUER = object()
 
 
@@ -666,6 +681,10 @@ def _validate_preflight(db: Session, job: FacebookVideoJob) -> None:
             retryable=False,
         )
 
+    from instagram_sync_dispatch import video_authorized
+    if not video_authorized(db, post):
+        raise _PreflightError("auto_sync_not_authorized", "Auto sync authorization expired.", retryable=False)
+
     with _verified_video_stream(asset):
         pass
 
@@ -1202,7 +1221,8 @@ def _preflight_failure_result(
     *,
     now: datetime | None,
 ) -> WorkerCycleResult:
-    if error.retryable:
+    from publishing import MAX_ATTEMPTS, is_managed
+    if error.retryable and not (job.claim_count >= MAX_ATTEMPTS and is_managed(db, job.post_id)):
         return _defer_claim(
             db,
             job,
@@ -1253,12 +1273,12 @@ def process_claimed_job(
         return WorkerCycleResult("unauthorized", lease.post_id)
 
     allow_meta_submission = (
-        META_VIDEO_SUBMISSION_ENABLED
+        meta_video_submission_enabled()
         if authorization is None
         else authorization.allow_meta_submission
     )
     allow_meta_polling = (
-        META_VIDEO_POLLING_ENABLED
+        meta_video_polling_enabled()
         if authorization is None
         else authorization.allow_meta_polling
     )
@@ -1355,6 +1375,7 @@ def process_claimed_job(
                     verify_authorized_facebook_video,
                 )
 
+                _rollback(db, "Could not release the video polling transaction.")
                 verification = verify_authorized_facebook_video(
                     session_factory,
                     lease,
@@ -1478,6 +1499,7 @@ def process_claimed_job(
                 lease_generation=lease.generation,
             )
             try:
+                _rollback(db, "Could not release the video submission transaction.")
                 submission = submit_authorized_facebook_video(
                     session_factory,
                     authorization,
