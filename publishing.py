@@ -4,10 +4,11 @@ from datetime import datetime, timezone
 from hashlib import sha256
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, inspect
 from sqlalchemy.exc import IntegrityError
 
 from models import (Post, PublishingDestination as Destination, PublishingGroup as Group,
+                    CampaignPost, Campaign,
                     FacebookReelJob, FacebookVideoJob, InstagramVideoJob)
 from schma import PublishingRequest
 
@@ -37,6 +38,19 @@ def _schedule(value, now):
     if value is not None and value <= now:
         raise HTTPException(422, "scheduled_at must be in the future.")
     return value or now
+
+
+def _campaign_schedule_check(db, group, scheduled_at):
+    # Migration 018 is deployed after the existing publishing schema. Ordinary
+    # publishing must remain usable during that rollout window.
+    if not inspect(db.get_bind()).has_table("campaigns"):
+        return
+    campaign = db.scalar(select(Campaign).join(CampaignPost, CampaignPost.campaign_id == Campaign.id)
+                         .where(CampaignPost.publishing_group_id == group.id,
+                                CampaignPost.owner_user_id == group.owner_user_id,
+                                Campaign.deleted_at.is_(None)))
+    if campaign and not (campaign.start_date <= scheduled_at <= campaign.end_date):
+        raise HTTPException(422, "scheduled_at must be within the campaign date range.")
 
 
 def _retryable(group, item, post, fb_job, ig_job, reel=None):
@@ -160,14 +174,15 @@ def _attach(db, group, posts, now):
         ))
 
 
-def _save(db, group):
+def _save(db, group, commit=True):
     db.flush()
     result = detail(db, group.owner_user_id, group.id)
-    db.commit()
+    if commit:
+        db.commit()
     return result
 
 
-def create(db, user, request, key, prepare_post):
+def create(db, user, request, key, prepare_post, commit=True):
     owner = user.internal_user_id
     fingerprint = sha256(request.model_dump_json().encode()).hexdigest()
     lookup = select(Group).filter_by(owner_user_id=owner, idempotency_key=key)
@@ -199,7 +214,7 @@ def create(db, user, request, key, prepare_post):
             raise
         return replay(winner)
     _attach(db, group, posts, now)
-    return _save(db, group)
+    return _save(db, group, commit=commit)
 
 
 def _locked(db, owner, group_id):
@@ -241,6 +256,7 @@ def edit(db, user, group_id, request: PublishingRequest, prepare_post):
     now = database_now(db)
     if "scheduled_at" in request.model_fields_set:
         group.scheduled_at = _schedule(request.scheduled_at, now)
+        _campaign_schedule_check(db, group, group.scheduled_at)
     # Remove the referencing rows first. Fresh destination IDs fence stale
     # candidates, while retained platforms keep their original child post IDs.
     for item in destinations:
@@ -271,6 +287,7 @@ def reschedule(db, owner, group_id, request):
     group, _, _ = _locked(db, owner, group_id)
     group.updated_at = database_now(db)
     group.scheduled_at = _schedule(request.scheduled_at, group.updated_at)
+    _campaign_schedule_check(db, group, group.scheduled_at)
     return _save(db, group)
 
 

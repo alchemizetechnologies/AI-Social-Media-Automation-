@@ -594,6 +594,7 @@ class Post(Base):
 
     __tablename__ = "posts"
     __table_args__ = (
+        UniqueConstraint("id", "owner_user_id", name="uq_posts_id_owner"),
         Index("ix_posts_owner_user_id", "owner_user_id"),
         Index(
             "uq_posts_facebook_video_id",
@@ -714,6 +715,7 @@ class PublishingGroup(Base):
         UniqueConstraint("owner_user_id", "idempotency_key", name="uq_publishing_owner_key"),
         UniqueConstraint("id", "owner_user_id", "media_asset_id", "media_type",
                          name="uq_publishing_group_binding"),
+        UniqueConstraint("id", "owner_user_id", name="uq_publishing_id_owner"),
         ForeignKeyConstraint(
             ["media_asset_id", "owner_user_id", "media_type"],
             ["media_assets.id", "media_assets.owner_user_id", "media_assets.media_type"],
@@ -739,6 +741,68 @@ class PublishingGroup(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False)
     cancelled_at = Column(DateTime(timezone=True))
     completed_at = Column(DateTime(timezone=True))
+
+
+class Campaign(Base):
+    __tablename__ = "campaigns"
+    __table_args__ = (
+        UniqueConstraint("id", "owner_user_id", name="uq_campaigns_id_owner"),
+        CheckConstraint("length(trim(name)) > 0", name="ck_campaigns_name_nonempty"),
+        CheckConstraint("end_date >= start_date", name="ck_campaigns_date_range"),
+        CheckConstraint(
+            "status IN ('draft','scheduled','active','completed','cancelled','failed')",
+            name="ck_campaigns_status",
+        ),
+        Index("ix_campaigns_owner_created", "owner_user_id", "created_at", "id"),
+        Index("ix_campaigns_owner_status", "owner_user_id", "status"),
+        Index("ix_campaigns_owner_dates", "owner_user_id", "start_date", "end_date"),
+    )
+
+    id = Column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    owner_user_id = Column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    name = Column(String(255), nullable=False)
+    description = Column(Text)
+    start_date = Column(DateTime(timezone=True), nullable=False)
+    end_date = Column(DateTime(timezone=True), nullable=False)
+    status = Column(String(32), nullable=False, server_default=text("'draft'"))
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp())
+    deleted_at = Column(DateTime(timezone=True))
+
+
+class CampaignPost(Base):
+    __tablename__ = "campaign_posts"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "publishing_group_id", name="uq_campaign_posts_campaign_group"),
+        ForeignKeyConstraint(
+            ["campaign_id", "owner_user_id"],
+            ["campaigns.id", "campaigns.owner_user_id"],
+            name="fk_campaign_posts_campaign_owner", ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["post_id", "owner_user_id"],
+            ["posts.id", "posts.owner_user_id"],
+            name="fk_campaign_posts_post_owner", ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["publishing_group_id", "owner_user_id"],
+            ["publishing_groups.id", "publishing_groups.owner_user_id"],
+            name="fk_campaign_posts_group_owner", ondelete="RESTRICT",
+        ),
+        Index("ix_campaign_posts_campaign_schedule", "campaign_id", "created_at", "id"),
+        Index("ix_campaign_posts_owner_post", "owner_user_id", "post_id"),
+    )
+
+    id = Column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    campaign_id = Column(Uuid(as_uuid=False), nullable=False)
+    owner_user_id = Column(String(36), nullable=False)
+    # Representative child post for compatibility; the logical identity is the group.
+    post_id = Column(Integer, nullable=True)
+    # Scheduling is authoritative in PublishingGroup.scheduled_at. This link is nullable
+    # until the normal publishing-group creation flow attaches the post.
+    publishing_group_id = Column(Uuid(as_uuid=False), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp())
 
 
 class PublishingDestination(Base):

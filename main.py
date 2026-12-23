@@ -193,8 +193,10 @@ from schma import (
     PublishingRetry,
     PublishingSchedule,
 )
+from campaign_routes import router as campaign_router
 
 app = FastAPI(docs_url=None)
+app.include_router(campaign_router)
 app.add_middleware(FacebookVideoCapabilityLogRedactionMiddleware)
 app.add_middleware(RequestBodyLimitMiddleware)
 logger = logging.getLogger(__name__)
