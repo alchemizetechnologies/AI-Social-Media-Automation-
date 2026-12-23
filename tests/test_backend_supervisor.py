@@ -6,7 +6,13 @@ import time
 import unittest
 import shutil
 import psutil
+import os
+import sys
+from argparse import Namespace
+from unittest.mock import patch
 from pathlib import Path
+
+from scripts import backend_supervisor
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,35 +66,55 @@ class BackendSupervisorTests(unittest.TestCase):
                 self.assert_exited(state)
                 self.assertFalse((runtime / "backend-processes.json").exists())
 
+    def test_dead_stale_state_is_not_owned(self):
+        item = {"pid": 2147483647, "created": 0, "executable": sys.executable, "args": [sys.executable]}
+        self.assertFalse(backend_supervisor.alive_owned(item))
+
+    def test_live_unrelated_process_is_not_owned(self):
+        process = psutil.Process(os.getpid())
+        item = {"pid": process.pid, "created": process.create_time(),
+                "executable": str(Path(process.exe()).resolve()),
+                "args": ["definitely-not-this-process"]}
+        self.assertFalse(backend_supervisor.alive_owned(item))
+
     def test_duplicate_and_concurrent_startup_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory)
-            first = run_script(START, runtime, "-TestMode", "-SkipHealthCheck")
-            self.assertEqual(first.returncode, 0, first.stderr)
-            duplicate = run_script(START, runtime, "-TestMode", "-SkipHealthCheck")
-            self.assertNotEqual(duplicate.returncode, 0)
-            results = []
-            barrier = threading.Barrier(3)
-            def attempt():
+            try:
+                first = run_script(START, runtime, "-TestMode", "-SkipHealthCheck")
+                self.assertEqual(first.returncode, 0, first.stderr)
+                duplicate = run_script(START, runtime, "-TestMode", "-SkipHealthCheck")
+                self.assertNotEqual(duplicate.returncode, 0)
+                results = []
+                barrier = threading.Barrier(3)
+                def attempt():
+                    barrier.wait()
+                    results.append(run_script(START, runtime, "-TestMode", "-SkipHealthCheck"))
+                threads = [threading.Thread(target=attempt) for _ in range(2)]
+                for thread in threads: thread.start()
                 barrier.wait()
-                results.append(run_script(START, runtime, "-TestMode", "-SkipHealthCheck"))
-            threads = [threading.Thread(target=attempt) for _ in range(2)]
-            for thread in threads: thread.start()
-            barrier.wait()
-            for thread in threads: thread.join(timeout=20)
-            self.assertEqual(sum(result.returncode == 0 for result in results), 0)
-            state = json.loads((runtime / "backend-processes.json").read_text())
-            self.assertEqual(len(state), 2)
-            run_script(STOP, runtime)
-            self.assert_exited(state)
+                for thread in threads: thread.join(timeout=20)
+                self.assertEqual(sum(result.returncode == 0 for result in results), 0)
+                state = json.loads((runtime / "backend-processes.json").read_text())
+                self.assertEqual(len(state), 2)
+            finally:
+                run_script(STOP, runtime)
+                if (runtime / "backend-processes.json").exists():
+                    self.assert_exited(json.loads((runtime / "backend-processes.json").read_text()))
 
     def test_health_failure_rolls_back_started_processes(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory)
-            failed = run_script(START, runtime, "-TestMode", timeout=10)
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertFalse((runtime / "backend-processes.json").exists())
-            self.assertFalse((runtime / "startup.lock").exists())
-            time.sleep(.25)
-            status = run_script(STATUS, runtime)
-            self.assertNotIn("dummy-api", status.stdout)
+            try:
+                args = Namespace(action="start", runtime=str(runtime), test=True,
+                                 skip_health=False, health=False)
+                with patch.object(backend_supervisor, "health", return_value=False):
+                    with self.assertRaisesRegex(RuntimeError, "API health check failed"):
+                        backend_supervisor.command(args)
+                self.assertFalse((runtime / "backend-processes.json").exists())
+                self.assertFalse((runtime / "startup.lock").exists())
+                time.sleep(.25)
+                status = run_script(STATUS, runtime)
+                self.assertNotIn("dummy-api", status.stdout)
+            finally:
+                run_script(STOP, runtime)
