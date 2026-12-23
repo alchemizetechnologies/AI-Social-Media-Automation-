@@ -501,7 +501,7 @@ class FacebookVideoDeliveryTests(unittest.TestCase):
         (self.media_directory / legacy_png_key).write_bytes(legacy_png_content)
 
         media_mount = next(
-            route for route in main.app.routes if route.name == "uploaded-media"
+            route for route in main.app.routes if getattr(route, "name", None) == "uploaded-media"
         )
         previous_directories = media_mount.app.all_directories
         previous_directory = media_mount.app.directory
@@ -563,7 +563,7 @@ class FacebookVideoDeliveryTests(unittest.TestCase):
         self.assertIsNone(legacy_post.media_asset_id)
 
         media_mount = next(
-            route for route in main.app.routes if route.name == "uploaded-media"
+            route for route in main.app.routes if getattr(route, "name", None) == "uploaded-media"
         )
         previous_directories = media_mount.app.all_directories
         previous_directory = media_mount.app.directory
@@ -594,7 +594,7 @@ class FacebookVideoDeliveryTests(unittest.TestCase):
             mocked_symlink = True
 
         media_mount = next(
-            route for route in main.app.routes if route.name == "uploaded-media"
+            route for route in main.app.routes if getattr(route, "name", None) == "uploaded-media"
         )
         previous_directories = media_mount.app.all_directories
         previous_directory = media_mount.app.directory

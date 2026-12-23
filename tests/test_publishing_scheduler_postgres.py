@@ -35,8 +35,12 @@ def migration_statements(schema):
         # Only migration 015 adds the auto-sync binding index.
         indexes = sorted((i for i in table.indexes if i.name != "uq_ig_sync_destination"), key=lambda i: i.name)
         for ddl in [CreateTable(table), *(CreateIndex(i) for i in indexes)]:
-            expected.append(str(ddl.compile(dialect=postgresql.dialect(),
-                                schema_translate_map={None: "public"}, render_schema_translate=True)))
+                rendered = str(ddl.compile(dialect=postgresql.dialect(),
+                                           schema_translate_map={None: "public"}, render_schema_translate=True))
+                # uq_publishing_id_owner belongs to migration 018, not this
+                # migration-013 baseline.
+                rendered = re.sub(r"CONSTRAINT uq_publishing_id_owner UNIQUE \(id, owner_user_id\),?", "", rendered)
+                expected.append(rendered)
     # Migration 014 alone adds Facebook Reels. Pin the earlier Facebook branch.
     expected = [s.replace("IN ('image','video','reel')", "IN ('image','video')", 1)
                 if "ck_publishing_target" in s else s for s in expected]

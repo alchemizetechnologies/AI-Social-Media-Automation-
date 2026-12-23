@@ -292,8 +292,12 @@ class PublishingTests(PublishingFixture):
             # The auto-sync binding index is introduced by migration 015.
             indexes = sorted((i for i in table.indexes if i.name != "uq_ig_sync_destination"), key=lambda i: i.name)
             for ddl in [CreateTable(table), *(CreateIndex(i) for i in indexes)]:
-                expected.append(str(ddl.compile(dialect=postgresql.dialect(), schema_translate_map={None: "public"},
-                                                render_schema_translate=True)) + ";")
+                rendered = str(ddl.compile(dialect=postgresql.dialect(), schema_translate_map={None: "public"},
+                                           render_schema_translate=True))
+                # uq_publishing_id_owner was introduced by migration 018; it
+                # must not be required when validating historical migration 013.
+                rendered = re.sub(r"CONSTRAINT uq_publishing_id_owner UNIQUE \(id, owner_user_id\),?", "", rendered)
+                expected.append(rendered + ";")
         # Restore the Facebook branch of the target check as it was before migration 014.
         baseline = "".join(expected).replace("IN ('image','video','reel')", "IN ('image','video')", 1)
         self.assertEqual(normalize(sql.read_text(encoding="utf-8")), normalize(baseline+"COMMIT;"))

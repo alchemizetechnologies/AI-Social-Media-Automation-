@@ -1532,7 +1532,7 @@ class SwaggerDocumentationTests(unittest.TestCase):
         self.assertIn("document.cookie", html)
         self.assertIn('request.headers["X-CSRF-Token"] = csrfToken;', html)
 
-        route_paths = {route.path for route in main.app.routes}
+        route_paths = {route.path for route in main.app.routes if hasattr(route, "path")}
         self.assertIn("/docs", route_paths)
         self.assertIn("/openapi.json", route_paths)
         self.assertIn("/auth/facebook/callback", route_paths)
