@@ -15,12 +15,14 @@ from sqlalchemy import (
     JSON,
     LargeBinary,
     SmallInteger,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
     Uuid,
     func,
     text,
+    event,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship, validates
@@ -122,6 +124,30 @@ class FacebookPageCredential(Base):
         onupdate=func.current_timestamp(),
         server_default=func.current_timestamp(),
     )
+
+
+class FacebookStoryEligibilityEvidence(Base):
+    __tablename__ = "facebook_story_eligibility_evidence"
+    __table_args__ = (
+        UniqueConstraint("page_credential_id", name="uq_fb_story_evidence_credential"),
+        CheckConstraint("expires_at > verified_at", name="ck_fb_story_evidence_expiry"),
+        Index("ix_fb_story_evidence_owner_page", "internal_user_id", "page_id"),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    internal_user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    page_credential_id = Column(String(36), ForeignKey("facebook_page_credentials.id", ondelete="CASCADE"), nullable=False)
+    page_id = Column(String(255), nullable=False)
+    credential_key_version = Column(SmallInteger, nullable=False)
+    pages_show_list = Column(String(16), nullable=False)
+    pages_read_engagement = Column(String(16), nullable=False)
+    pages_manage_posts = Column(String(16), nullable=False)
+    pages_read_user_content = Column(String(16), nullable=False)
+    verified_tasks = Column(String(512), nullable=False)
+    verified_at = Column(DateTime(timezone=True), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    provenance = Column(String(64), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), server_default=func.current_timestamp())
 
 
 class InstagramBusinessConnection(Base):
@@ -334,6 +360,11 @@ class InstagramAccountCredential(Base):
     instagram_user_id = Column(String(255), nullable=False)
     instagram_username = Column(String(255), nullable=True)
     account_type = Column(String(32), nullable=True)
+    operator_eligibility_status = Column(String(32), nullable=True)
+    operator_eligibility_source = Column(String(64), nullable=True)
+    operator_eligibility_verified_at = Column(DateTime(timezone=True), nullable=True)
+    operator_eligibility_operator = Column(String(255), nullable=True)
+    operator_eligibility_evidence = Column(String(2048), nullable=True)
     encrypted_access_token = Column(LargeBinary, nullable=True)
     token_expires_at = Column(DateTime(timezone=True), nullable=True)
     granted_permissions = Column(
@@ -690,6 +721,7 @@ class Post(Base):
     media_asset_id = Column(Uuid(as_uuid=False), nullable=True)
     user_name = Column(String(255), nullable=True)
     media_type = Column(String(16), nullable=False, default="unknown")
+    content_intent = Column(String(16), nullable=False, default="feed", server_default=text("'feed'"))
     media_url = Column(Text, nullable=True)
     created_at = Column(
         DateTime(timezone=True),
@@ -723,6 +755,7 @@ class PublishingGroup(Base):
         ),
         CheckConstraint("length(trim(idempotency_key)) > 0 AND length(request_hash) = 64",
                         name="ck_publishing_request"),
+        CheckConstraint("content_intent IN ('feed','story')", name="ck_publishing_group_content_intent"),
         CheckConstraint("cancelled_at IS NULL OR completed_at IS NULL", name="ck_publishing_group_end"),
         Index("ix_publishing_history", "owner_user_id", "created_at", "id"),
         Index("ix_publishing_group_due", "scheduled_at", "id",
@@ -736,6 +769,7 @@ class PublishingGroup(Base):
     caption = Column(String(2200), nullable=False)
     media_asset_id = Column(Uuid(as_uuid=False), nullable=False)
     media_type = Column(String(16), nullable=False)
+    content_intent = Column(String(16), nullable=False, server_default=text("'feed'"))
     scheduled_at = Column(DateTime(timezone=True), nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False)
     updated_at = Column(DateTime(timezone=True), nullable=False)
@@ -768,6 +802,109 @@ class Campaign(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp())
     deleted_at = Column(DateTime(timezone=True))
+
+class CampaignBudget(Base):
+    __tablename__ = "campaign_budgets"
+    __table_args__ = (UniqueConstraint("campaign_id", "owner_user_id", name="uq_campaign_budgets_campaign_owner"), UniqueConstraint("id", "owner_user_id", name="uq_campaign_budgets_id_owner"), CheckConstraint("total_planned_amount >= 0"), CheckConstraint("daily_planned_amount >= 0"), CheckConstraint("actual_expenditure >= 0"), CheckConstraint("end_date >= start_date"), ForeignKeyConstraint(["campaign_id", "owner_user_id"], ["campaigns.id", "campaigns.owner_user_id"], ondelete="CASCADE"), Index("ix_campaign_budgets_owner_campaign", "owner_user_id", "campaign_id"))
+    id = Column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    campaign_id = Column(Uuid(as_uuid=False), nullable=False)
+    owner_user_id = Column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    total_planned_amount = Column(Numeric(18, 2), nullable=False)
+    daily_planned_amount = Column(Numeric(18, 2), nullable=False)
+    currency = Column(String(3), nullable=False)
+    start_date = Column(DateTime(timezone=True), nullable=False)
+    end_date = Column(DateTime(timezone=True), nullable=False)
+    actual_expenditure = Column(Numeric(18, 2), nullable=False, server_default=text("0"))
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp())
+
+class CampaignBudgetAllocation(Base):
+    __tablename__ = "campaign_budget_allocations"
+    __table_args__ = (UniqueConstraint("budget_id", "platform", name="uq_campaign_budget_allocations_platform"), CheckConstraint("planned_amount >= 0"), CheckConstraint("actual_expenditure >= 0"), ForeignKeyConstraint(["budget_id", "owner_user_id"], ["campaign_budgets.id", "campaign_budgets.owner_user_id"], ondelete="CASCADE"))
+    id = Column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    budget_id = Column(Uuid(as_uuid=False), nullable=False)
+    owner_user_id = Column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    platform = Column(String(32), nullable=False)
+    planned_amount = Column(Numeric(18, 2), nullable=False)
+    actual_expenditure = Column(Numeric(18, 2), nullable=False, server_default=text("0"))
+
+class CampaignBudgetExpenditure(Base):
+    __tablename__ = "campaign_budget_expenditures"
+    __table_args__ = (UniqueConstraint("owner_user_id", "idempotency_key", name="uq_campaign_budget_expenditures_key"), Index("ix_campaign_budget_expenditures_budget_date", "budget_id", "recorded_at"))
+    id = Column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    budget_id = Column(Uuid(as_uuid=False), nullable=False)
+    owner_user_id = Column(String(36), nullable=False)
+    amount = Column(Numeric(18, 2), nullable=False)
+    platform = Column(String(32))
+    source = Column(String(16), nullable=False, server_default=text("'manual'"))
+    idempotency_key = Column(String(128), nullable=False)
+    recorded_at = Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp())
+
+class AIGenerationJob(Base):
+    __tablename__ = "ai_generation_jobs"
+    __table_args__ = (
+        UniqueConstraint("owner_user_id", "idempotency_key", name="uq_ai_generation_owner_key"),
+        Index("ix_ai_generation_owner_created", "owner_user_id", "created_at", "id"),
+        CheckConstraint("status IN ('queued','submitted','processing','completed','failed','reconciliation_required')", name="ck_ai_generation_status"),
+        CheckConstraint("content_type IN ('image','video','reel','story','text')", name="ck_ai_generation_content_type"),
+    )
+    id = Column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    owner_user_id = Column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    idempotency_key = Column(String(128), nullable=False)
+    prompt = Column(Text, nullable=False)
+    negative_prompt = Column(Text)
+    parameters = Column(JSON, nullable=False, server_default=text("'{}'"))
+    content_type = Column(String(16), nullable=False)
+    provider = Column(String(32), nullable=False)
+    model = Column(String(255), nullable=False)
+    provider_request_id = Column(String(255))
+    status = Column(String(32), nullable=False, server_default=text("'queued'"))
+    media_asset_id = Column(Uuid(as_uuid=False), ForeignKey("media_assets.id", ondelete="RESTRICT"))
+    error_code = Column(String(64))
+    error_detail = Column(Text)
+    usage = Column(JSON)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp())
+    completed_at = Column(DateTime(timezone=True))
+    lease_owner = Column(String(128))
+    lease_expires_at = Column(DateTime(timezone=True))
+    attempt_count = Column(Integer, nullable=False, server_default=text("0"))
+    reserved_at = Column(DateTime(timezone=True))
+    reservation_released_at = Column(DateTime(timezone=True))
+    media_outputs = relationship("AIGenerationMedia", back_populates="job", cascade="all, delete-orphan")
+
+class AIGenerationMedia(Base):
+    __tablename__ = "ai_generation_media"
+    __table_args__ = (UniqueConstraint("job_id","output_index",name="uq_ai_generation_media_output"), UniqueConstraint("job_id","media_asset_id",name="uq_ai_generation_media_asset"))
+    id=Column(Uuid(as_uuid=False),primary_key=True,default=lambda:str(uuid4()))
+    job_id=Column(Uuid(as_uuid=False),ForeignKey("ai_generation_jobs.id",ondelete="CASCADE"),nullable=False); owner_user_id=Column(String(36),ForeignKey("users.id",ondelete="RESTRICT"),nullable=False)
+    media_asset_id=Column(Uuid(as_uuid=False),ForeignKey("media_assets.id",ondelete="RESTRICT"),nullable=False); output_index=Column(Integer,nullable=False); created_at=Column(DateTime(timezone=True),nullable=False,server_default=func.current_timestamp())
+    job = relationship("AIGenerationJob", back_populates="media_outputs")
+
+class AIQuotaReservation(Base):
+    __tablename__ = "ai_quota_reservations"
+    __table_args__ = (UniqueConstraint("job_id", name="uq_ai_quota_reservation_job"), Index("ix_ai_quota_reservation_owner_created", "owner_user_id", "created_at"), CheckConstraint("state IN ('reserved','released','consumed')", name="ck_ai_quota_reservation_state"))
+    id=Column(Uuid(as_uuid=False),primary_key=True,default=lambda:str(uuid4()))
+    job_id=Column(Uuid(as_uuid=False),ForeignKey("ai_generation_jobs.id",ondelete="CASCADE"),nullable=False)
+    owner_user_id=Column(String(36),ForeignKey("users.id",ondelete="RESTRICT"),nullable=False)
+    state=Column(String(16),nullable=False,server_default=text("'reserved'"))
+    created_at=Column(DateTime(timezone=True),nullable=False,server_default=func.current_timestamp())
+    released_at=Column(DateTime(timezone=True)); consumed_at=Column(DateTime(timezone=True)); provider_cost=Column(Numeric(18,8),nullable=True)
+
+class Lead(Base):
+    __tablename__ = "leads"
+    __table_args__ = (Index("ix_leads_owner_created", "owner_user_id", "created_at", "id"), Index("ix_leads_owner_status", "owner_user_id", "status"), Index("ix_leads_owner_email", "owner_user_id", "email"), Index("uq_leads_owner_normalized_email", "owner_user_id", text("lower(email)"), unique=True, postgresql_where=text("email IS NOT NULL"), sqlite_where=text("email IS NOT NULL")), CheckConstraint("status IN ('new','contacted','qualified','converted','lost')", name="ck_leads_status"))
+    id=Column(Uuid(as_uuid=False), primary_key=True, default=lambda:str(uuid4()))
+    owner_user_id=Column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    name=Column(String(255), nullable=False); email=Column(String(320)); phone=Column(String(64)); source=Column(String(64)); platform=Column(String(32))
+    campaign_id=Column(Uuid(as_uuid=False), nullable=True); requirements=Column(Text); status=Column(String(16), nullable=False, server_default=text("'new'"))
+    created_at=Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp()); updated_at=Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp())
+
+class LeadNote(Base):
+    __tablename__="lead_notes"
+    id=Column(Uuid(as_uuid=False),primary_key=True,default=lambda:str(uuid4())); lead_id=Column(Uuid(as_uuid=False),ForeignKey("leads.id",ondelete="CASCADE"),nullable=False); owner_user_id=Column(String(36),ForeignKey("users.id",ondelete="RESTRICT"),nullable=False); note=Column(Text,nullable=False); created_at=Column(DateTime(timezone=True),nullable=False,server_default=func.current_timestamp())
+
+class LeadStatusHistory(Base):
+    __tablename__="lead_status_history"
+    id=Column(Uuid(as_uuid=False),primary_key=True,default=lambda:str(uuid4())); lead_id=Column(Uuid(as_uuid=False),ForeignKey("leads.id",ondelete="CASCADE"),nullable=False); owner_user_id=Column(String(36),ForeignKey("users.id",ondelete="RESTRICT"),nullable=False); old_status=Column(String(16)); new_status=Column(String(16),nullable=False); created_at=Column(DateTime(timezone=True),nullable=False,server_default=func.current_timestamp())
 
 
 class CampaignPost(Base):
@@ -812,6 +949,8 @@ class PublishingDestination(Base):
         Index("uq_ig_sync_destination", "group_id", "owner_user_id", "facebook_page_id", "media_type",
               unique=True),
         UniqueConstraint("post_id", name="uq_publishing_post"),
+        Index("ix_publishing_story_status", "story_status", "story_expires_at",
+              postgresql_where=text("content_intent = 'story'")),
         ForeignKeyConstraint(
             ["group_id", "owner_user_id", "media_asset_id", "media_type"],
             ["publishing_groups.id", "publishing_groups.owner_user_id",
@@ -834,6 +973,28 @@ class PublishingDestination(Base):
             "IS NOT NULL AND facebook_page_id IS NULL AND media_type IN ('image','video','reel'))",
             name="ck_publishing_target",
         ),
+        CheckConstraint("content_intent IN ('feed','story')", name="ck_publishing_content_intent"),
+        CheckConstraint(
+            "(content_intent = 'feed' AND story_media_kind IS NULL AND story_container_id IS NULL "
+            "AND story_remote_id IS NULL AND story_status IS NULL AND story_published_at IS NULL "
+            "AND story_expires_at IS NULL AND story_last_checked_at IS NULL AND story_error_code IS NULL "
+            "AND story_error_detail IS NULL) OR "
+            "(content_intent = 'story' AND story_media_kind IS NOT NULL "
+            "AND story_media_kind IN ('image','video') "
+            "AND media_type = story_media_kind)",
+            name="ck_publishing_story_fields",
+        ),
+        CheckConstraint(
+            "story_status IS NULL OR story_status IN ('pending','claimed','submitted','publishing',"
+            "'published','expired','failed','retry_wait','cancelled','reconciliation_required')",
+            name="ck_publishing_story_status",
+        ),
+        CheckConstraint(
+            "(story_expires_at IS NULL OR story_published_at IS NULL OR story_expires_at > story_published_at) "
+            "AND (story_status <> 'published' OR story_published_at IS NOT NULL) "
+            "AND (story_status <> 'expired' OR story_expires_at IS NOT NULL)",
+            name="ck_publishing_story_timestamps",
+        ),
         CheckConstraint("status IN ('pending','claimed','submitted','retry_wait','published',"
                         "'failed','reconciliation_required','cancelled')", name="ck_publishing_status"),
         CheckConstraint("attempt_count >= 0 AND claim_generation >= 0", name="ck_publishing_counters"),
@@ -843,6 +1004,47 @@ class PublishingDestination(Base):
             "AND lease_expires_at > claimed_at AND claim_generation > 0) OR "
             "(status <> 'claimed' AND lease_owner IS NULL AND lease_expires_at IS NULL)",
             name="ck_publishing_lease",
+        ),
+        CheckConstraint(
+            "(platform = 'facebook' AND content_intent = 'story') OR "
+            "(story_intent_at IS NULL AND story_intent_generation IS NULL AND story_external_state IS NULL "
+            "AND story_provider_post_id IS NULL AND story_ack_metadata IS NULL AND story_acknowledged_at IS NULL)",
+            name="ck_fb_story_intent_scope",
+        ),
+        CheckConstraint(
+            "(platform <> 'facebook' OR content_intent <> 'story' OR story_external_state IS NULL "
+            "OR story_external_state IN ('intent_persisted','photo_upload_started','photo_uploaded',"
+            "'story_publish_started','provider_acknowledged','confirmed','uncertain'))",
+            name="ck_fb_story_external_state",
+        ),
+        CheckConstraint(
+            "(platform <> 'facebook' OR content_intent <> 'story' OR story_intent_generation IS NULL "
+            "OR story_intent_generation > 0)", name="ck_fb_story_intent_generation",
+        ),
+        CheckConstraint(
+            "(platform <> 'facebook' OR content_intent <> 'story' OR story_ack_metadata IS NULL "
+            "OR length(CAST(story_ack_metadata AS TEXT)) <= 1536)",
+            name="ck_fb_story_ack_metadata",
+        ),
+        CheckConstraint(
+            "(platform <> 'facebook' OR content_intent <> 'story' OR story_external_state IS NULL "
+            "OR story_intent_at IS NOT NULL OR story_external_state IN ('confirmed','uncertain'))",
+            name="ck_fb_story_intent_timestamp",
+        ),
+        CheckConstraint(
+            "(platform <> 'facebook' OR content_intent <> 'story' OR story_external_state IS NULL "
+            "OR story_external_state NOT IN ('intent_persisted','photo_upload_started','photo_uploaded','story_publish_started','provider_acknowledged','uncertain') "
+            "OR status <> 'retry_wait')", name="ck_fb_story_unresolved_retry",
+        ),
+        CheckConstraint(
+            "(platform <> 'facebook' OR content_intent <> 'story' OR story_external_state <> 'confirmed' "
+            "OR (story_remote_id IS NOT NULL AND story_status = 'published' AND story_published_at IS NOT NULL))",
+            name="ck_fb_story_confirmed_id",
+        ),
+        CheckConstraint(
+            "(platform <> 'facebook' OR content_intent <> 'story' OR story_acknowledged_at IS NULL "
+            "OR story_external_state IN ('provider_acknowledged','confirmed'))",
+            name="ck_fb_story_ack_timestamp",
         ),
         CheckConstraint("(status = 'retry_wait') = (next_retry_at IS NOT NULL)", name="ck_publishing_retry"),
         CheckConstraint("(status = 'cancelled') = (cancelled_at IS NOT NULL)", name="ck_publishing_cancel"),
@@ -859,6 +1061,7 @@ class PublishingDestination(Base):
     owner_user_id = Column(String(36), nullable=False)
     media_asset_id = Column(Uuid(as_uuid=False), nullable=False)
     media_type = Column(String(16), nullable=False)
+    content_intent = Column(String(16), nullable=False, server_default=text("'feed'"))
     platform = Column(String(50), nullable=False)
     facebook_page_id = Column(String(255))
     instagram_account_id = Column(String(255))
@@ -875,6 +1078,21 @@ class PublishingDestination(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False)
     cancelled_at = Column(DateTime(timezone=True))
     completed_at = Column(DateTime(timezone=True))
+    story_media_kind = Column(String(16))
+    story_container_id = Column(String(255))
+    story_remote_id = Column(String(255))
+    story_status = Column(String(32))
+    story_published_at = Column(DateTime(timezone=True))
+    story_expires_at = Column(DateTime(timezone=True))
+    story_last_checked_at = Column(DateTime(timezone=True))
+    story_error_code = Column(String(64))
+    story_error_detail = Column(String(2048))
+    story_intent_at = Column(DateTime(timezone=True))
+    story_intent_generation = Column(Integer)
+    story_external_state = Column(String(32))
+    story_provider_post_id = Column(String(255))
+    story_ack_metadata = Column(JSON().with_variant(JSONB(), "postgresql"))
+    story_acknowledged_at = Column(DateTime(timezone=True))
 
 
 class InstagramVideoJob(Base):

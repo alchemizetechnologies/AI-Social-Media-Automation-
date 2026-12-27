@@ -6,6 +6,10 @@ services commit their own attempt markers before making irreversible calls.
 import logging
 import os
 import signal
+import traceback
+import re
+import json
+from pathlib import Path
 from dataclasses import dataclass
 from datetime import timedelta
 from threading import Event
@@ -20,16 +24,66 @@ import instagram_video
 import instagram_sync_dispatch
 import facebook_video_worker as facebook_worker
 import main as engines
+import facebook_story_publishing
+import instagram_story_publishing
+import instagram_publishing
+from story_validation import validate_story_asset, validate_story_facebook_target, validate_story_instagram_target
+from story_lifecycle import expire_stories, preserve_uncertain_outcome, record_confirmed_publication, STORY_EXPIRY
 from database import SessionLocal
 from models import (
     FacebookReelJob, FacebookVideoJob, InstagramVideoJob, MediaAsset, Post,
     PublishingDestination as Destination, PublishingGroup as Group,
+    FacebookPageCredential, FacebookStoryEligibilityEvidence,
 )
 from publishing import MAX_ATTEMPTS, RETRYABLE, _utc, database_now
 
 LEASE = timedelta(minutes=5)
 DONE = ("published", "failed", "cancelled")
 REVIEW = "reconciliation_required"
+UNRESOLVED_STORY_INTENTS = (
+    "intent_persisted", "photo_upload_started", "photo_uploaded",
+    "story_publish_started", "provider_acknowledged", "uncertain",
+)
+
+def _safe_facebook_story_metadata(value):
+    if not isinstance(value, (list, tuple)):
+        return []
+    safe = []
+    for item in value[:8]:
+        if not isinstance(item, dict):
+            continue
+        observation = {}
+        status = item.get("http_status")
+        if isinstance(status, int) and not isinstance(status, bool):
+            observation["http_status"] = status
+        fields = item.get("fields")
+        if isinstance(fields, (list, tuple)):
+            clean = [x for x in fields if isinstance(x, str) and len(x) <= 64 and not re.search(r"(?i)(token|secret|authorization|cookie|header|signature|url)", x)]
+            observation["fields"] = sorted(set(clean))[:64]
+        identifiers = item.get("identifiers")
+        if isinstance(identifiers, dict):
+            ids = {k: str(identifiers[k]) for k in ("id", "story_id", "post_id", "photo_id", "video_id") if isinstance(identifiers.get(k), (str, int)) and not isinstance(identifiers.get(k), bool) and len(str(identifiers[k])) <= 255}
+            if ids:
+                observation["identifiers"] = ids
+        if isinstance(item.get("success"), bool):
+            observation["success"] = item["success"]
+        if observation:
+            safe.append(observation)
+    try:
+        if len(json.dumps(safe, separators=(",", ":"), ensure_ascii=True)) > 1536:
+            return []
+    except (TypeError, ValueError):
+        return []
+    return safe
+
+def _facebook_ack_metadata(value):
+    observations = _safe_facebook_story_metadata(value)
+    merged = {}
+    for item in observations:
+        for key in ("http_status", "fields", "identifiers", "success"):
+            if key in item:
+                merged[key] = item[key]
+    return merged
 log = logging.getLogger(__name__)
 
 
@@ -37,13 +91,15 @@ class LostLease(Exception):
     pass
 
 
-@dataclass(frozen=True)
+@dataclass
 class Claim:
     group: str
     destination: str
     owner: str
     worker: str
     generation: int
+    story_remote_id: str | None = None
+    story_container_id: str | None = None
 
 
 def _candidate(now, condition):
@@ -75,6 +131,15 @@ def claim_next(factory, worker):
         if not row:
             return None
         g, d = row
+        if (d.platform == "facebook" and d.content_intent == "story"
+                and d.story_external_state in UNRESOLVED_STORY_INTENTS):
+            # An expired lease is not evidence that an irreversible provider
+            # operation did not start. Quarantine it without re-submitting.
+            post = _post(db, d)
+            preserve_uncertain_outcome(d, "publish_outcome_unknown",
+                                       "Unresolved Facebook Story intent survived lease expiration.")
+            _finish(db, g, d, post, now, REVIEW, "publish_outcome_unknown")
+            return None
         # Charge the attempt durably, including a crash during preflight.
         if d.attempt_count < MAX_ATTEMPTS:
             d.attempt_count += 1
@@ -90,6 +155,51 @@ def claim_next(factory, worker):
         d.claimed_at = d.updated_at = g.updated_at = now
         d.lease_expires_at = now + LEASE
         d.next_retry_at = None
+        return Claim(g.id, d.id, g.owner_user_id, worker, d.claim_generation)
+
+def claim_specific(factory, worker, destination_id):
+    """Atomically claim exactly one destination for controlled execution."""
+    with factory.begin() as db:
+        now = database_now(db)
+        row = db.execute(select(Group, Destination).join(
+            Destination, and_(Destination.group_id == Group.id,
+                              Destination.owner_user_id == Group.owner_user_id)
+        ).where(Destination.id == destination_id,
+                Group.cancelled_at.is_(None), Group.completed_at.is_(None),
+                Group.scheduled_at <= now, Destination.status == "pending",
+                Destination.content_intent == "story",
+                or_(Destination.platform != "facebook",
+                    Destination.story_external_state.is_(None)),
+                Destination.attempt_count < MAX_ATTEMPTS)
+        .with_for_update(of=(Group, Destination))).first()
+        if not row:
+            return None
+        g, d = row
+        if d.platform == "facebook":
+            if (os.getenv("FACEBOOK_STORY_EXPERIMENTAL_ENABLED", "0").casefold()
+                    not in {"1", "true", "yes"} or d.media_type != "image"
+                    or d.story_media_kind != "image"):
+                return None
+            credential = db.scalar(select(FacebookPageCredential).where(
+                FacebookPageCredential.internal_user_id == g.owner_user_id,
+                FacebookPageCredential.page_id == d.facebook_page_id,
+                FacebookPageCredential.is_active.is_(True),
+            ))
+            evidence = db.scalar(select(FacebookStoryEligibilityEvidence).where(
+                FacebookStoryEligibilityEvidence.internal_user_id == g.owner_user_id,
+                FacebookStoryEligibilityEvidence.page_id == d.facebook_page_id,
+                FacebookStoryEligibilityEvidence.page_credential_id == (credential.id if credential else None),
+            ))
+            now_check = database_now(db)
+            if (credential is None or evidence is None or evidence.credential_key_version != credential.encryption_key_version
+                    or evidence.expires_at <= now_check
+                    or evidence.pages_manage_posts != "granted"
+                    or not ({"CREATE_CONTENT", "MANAGE"} & set(evidence.verified_tasks.split(",")))):
+                return None
+        d.attempt_count = min(d.attempt_count + 1, MAX_ATTEMPTS)
+        d.status = "claimed"; d.claim_generation += 1; d.lease_owner = worker
+        d.claimed_at = d.updated_at = g.updated_at = now
+        d.lease_expires_at = now + LEASE; d.next_retry_at = None
         return Claim(g.id, d.id, g.owner_user_id, worker, d.claim_generation)
 
 
@@ -179,6 +289,9 @@ def _submit(db, claim):
         previous = db.scalar(select(InstagramVideoJob).filter_by(
             post_id=d.post_id, owner_user_id=claim.owner).with_for_update())
     post = _post(db, d)
+    if d.content_intent == "story":
+        _submit_story(db, g, d, post, now, claim)
+        return
     if _result(db, g, d, post, now):
         db.commit()
         return
@@ -240,12 +353,128 @@ def _submit(db, claim):
     service(db, post, claim.owner)
 
 
+def _submit_story(db, group, destination, post, now, claim):
+    """Dispatch Story destinations only through Story adapters."""
+    asset = validate_story_asset(db, destination.owner_user_id, destination.media_asset_id, destination.media_type)
+    if destination.platform == "facebook":
+        credential = engines.validate_facebook_page_target(db, destination.owner_user_id, destination.facebook_page_id)
+        validate_story_facebook_target(credential)
+        token = engines.get_facebook_page_access_token(db, destination.owner_user_id, destination.facebook_page_id)
+        if not token: raise HTTPException(409, "Facebook Story publishing is unavailable.")
+        if destination.media_type != "image" or destination.story_media_kind != "image":
+            raise HTTPException(422, "Only Facebook Image Stories are supported by the experimental path.")
+        _persist_facebook_story_intent(db, claim)
+        # The intent commit is deliberately complete before any provider call.
+        def persist_photo(photo_id):
+            _, current, stamp = _lock(db, claim)
+            current.story_container_id = photo_id
+            current.story_status = "publishing"
+            current.story_last_checked_at = stamp
+            db.flush()
+            db.commit()
+        def persist_stage(stage, provider_id, _unused):
+            _, current, stamp = _lock(db, claim)
+            current.story_external_state = stage
+            if stage == "photo_uploaded":
+                current.story_container_id = provider_id
+            elif stage == "provider_acknowledged":
+                current.story_provider_post_id = provider_id
+                current.story_ack_metadata = _facebook_ack_metadata(response_observations)
+                current.story_acknowledged_at = stamp
+            current.story_last_checked_at = stamp
+            current.updated_at = stamp
+            db.flush()
+            db.commit()
+        response_observations = []
+        try:
+            result = facebook_story_publishing.publish_photo_story(
+                token, destination.facebook_page_id, post.media_url, post.caption,
+                engines.get_facebook_graph_api_version(), on_photo_uploaded=persist_photo,
+                on_response_metadata=response_observations.append, on_stage=persist_stage)
+        except facebook_story_publishing.FacebookStoryAcknowledgedOutcome as exc:
+            verified = facebook_story_publishing.verify_photo_story(
+                token, destination.facebook_page_id, exc.provider_post_id,
+                destination.story_container_id, engines.get_facebook_graph_api_version())
+            if verified is None:
+                raise
+            _, current, stamp = _lock(db, claim)
+            current.story_ack_metadata = _facebook_ack_metadata(response_observations)
+            current.story_ack_metadata.setdefault("verification", verified)
+            current.story_external_state = "confirmed"
+            current.story_last_checked_at = stamp
+            current.status = "published"
+            current.story_status = "published"
+            current.story_published_at = stamp
+            current.story_expires_at = stamp + STORY_EXPIRY
+            current.lease_owner = current.lease_expires_at = None
+            current.completed_at = stamp
+            current.error_code = current.story_error_code = current.story_error_detail = None
+            db.commit()
+            post = _post(db, current)
+            post.status = "published"; post.facebook_status = "published"
+            group.completed_at = stamp; group.updated_at = stamp
+            db.commit()
+            return
+        except Exception as exc:
+            # Keep only sanitized transport metadata available to the outer
+            # quarantine path; never retain raw provider responses or secrets.
+            setattr(exc, "response_metadata", tuple(response_observations))
+            raise
+    elif destination.platform == "instagram":
+        validate_story_instagram_target(db, destination.owner_user_id, destination.instagram_account_id)
+        token = engines.get_instagram_publishing_token(db, destination.owner_user_id, destination.instagram_account_id)
+        if not token: raise HTTPException(409, "Instagram Story publishing is unavailable.")
+        def persist_container(container_id):
+            _, current, stamp = _lock(db, claim)
+            current.story_container_id = container_id
+            # Migration 026 permits ``publishing`` as the in-flight Story
+            # state; ``processing`` is not a valid database lifecycle value.
+            current.story_status = "publishing"
+            current.story_last_checked_at = stamp
+            db.flush()
+        result = instagram_story_publishing.publish_story(token, destination.instagram_account_id, post.media_url, destination.media_type, engines.get_instagram_graph_api_version(), post.caption, on_container_created=persist_container)
+    else:
+        raise HTTPException(422, "Unsupported Story platform.")
+    destination.story_container_id = result.get("container_id") or result.get("photo_id")
+    # Retain confirmed provider evidence outside the database transaction so a
+    # commit failure cannot turn a confirmed remote publication into retry_wait.
+    claim.story_remote_id = result.get("story_id") or result.get("remote_id")
+    claim.story_container_id = destination.story_container_id
+    if destination.platform == "facebook":
+        destination.story_external_state = "confirmed"
+    record_confirmed_publication(
+        destination,
+        result.get("story_id") or result.get("remote_id"),
+        now,
+        now + STORY_EXPIRY,
+    )
+    _finish(db, group, destination, post, now, "published")
+
+
+def _persist_facebook_story_intent(db, claim):
+    """Fence and durably commit the irreversible Facebook Story intent."""
+    group, destination, stamp = _lock(db, claim)
+    if (destination.platform != "facebook" or destination.content_intent != "story"
+            or destination.story_external_state not in (None,)):
+        raise LostLease()
+    destination.story_intent_at = stamp
+    destination.story_intent_generation = destination.claim_generation
+    destination.story_external_state = "intent_persisted"
+    destination.story_status = "publishing"
+    destination.updated_at = group.updated_at = stamp
+    db.commit()
+
+
 def execute(factory, claim):
     code = "publishing_failed"
     retry = False
+    uncertain = False
+    story_detail = None
+    story_container_id = None
     try:
         with factory() as db:
             _submit(db, claim)
+            db.commit()
     except LostLease:
         return
     except HTTPException as exc:
@@ -260,9 +489,70 @@ def execute(factory, claim):
             retry, code = True, "provider_unavailable"
     except instagram_video.VideoError as exc:
         code = "invalid_media" if str(exc) == "invalid_video_asset" else "authorization_required"
+    except instagram_story_publishing.InstagramStoryUncertainOutcome as exc:
+        uncertain, code = True, "publish_outcome_unknown"
+        story_detail = str({k: getattr(exc, k, None) for k in ("operation", "http_status", "meta_error_code", "meta_error_subcode", "message")})[:2048]
+    except instagram_story_publishing.InstagramStoryProcessingFailure as exc:
+        story_container_id = exc.container_id
+        uncertain = exc.uncertain
+        code = "publish_outcome_unknown" if uncertain else "container_processing"
+        story_detail = str({k: getattr(exc, k, None) for k in ("operation", "container_status_code", "container_status", "message")})[:2048]
+    except facebook_story_publishing.FacebookStoryUncertainOutcome as exc:
+        uncertain, code = True, "publish_outcome_unknown"
+        detail = {
+            "operation": getattr(exc, "operation", "facebook_story_publish"),
+            "http_status": getattr(exc, "http_status", None),
+            "meta_error_code": getattr(exc, "error_code", None),
+            "meta_error_subcode": getattr(exc, "error_subcode", None),
+            "message": str(exc),
+            "provider_post_id": getattr(exc, "provider_post_id", None),
+            "response_metadata": _safe_facebook_story_metadata(getattr(exc, "response_metadata", ())),
+        }
+        story_detail = json.dumps(detail, separators=(",", ":"), ensure_ascii=True)[:2048]
+    except facebook_story_publishing.FacebookGraphAPIError as exc:
+        uncertain = not (400 <= exc.http_status < 500 and exc.http_status not in (408, 429))
+        code = "publish_outcome_unknown" if uncertain else "authorization_required"
+        story_detail = str({
+            "operation": "facebook_story_publish",
+            "http_status": exc.http_status,
+            "meta_error_code": exc.error_code,
+            "meta_error_subcode": exc.error_subcode,
+            "message": str(exc),
+            "response_metadata": getattr(exc, "response_metadata", ()),
+        })[:2048]
+    except instagram_publishing.InstagramGraphAPIError as exc:
+        if exc.http_status in (401, 403, 404) or 400 <= exc.http_status < 500 and exc.http_status not in (408, 429):
+            code = "authorization_required"
+            story_detail = str({"operation": exc.operation, "http_status": exc.http_status, "meta_error_code": exc.error_code, "meta_error_subcode": exc.error_subcode, "message": str(exc)})[:2048]
+        else:
+            uncertain, code = True, "publish_outcome_unknown"
+            story_detail = str({"operation": exc.operation, "http_status": exc.http_status, "meta_error_code": exc.error_code, "meta_error_subcode": exc.error_subcode, "message": str(exc)})[:2048]
+    except instagram_publishing.InstagramTransportError as exc:
+        uncertain, code = True, "publish_outcome_unknown"
+        story_detail = str({"operation": exc.operation, "message": str(exc)})[:2048]
     except SQLAlchemyError:
-        retry, code = True, "provider_unavailable"
+        if claim.story_remote_id or claim.story_container_id:
+            uncertain, code = True, "publish_outcome_unknown"
+            story_detail = json.dumps({
+                "operation": "facebook_story_acknowledgement_persistence",
+                "story_id": claim.story_remote_id,
+                "container_id": claim.story_container_id,
+                "message": "Confirmed Story publication could not be durably acknowledged.",
+            }, separators=(",", ":"), ensure_ascii=True)[:2048]
+        else:
+            retry, code = True, "provider_unavailable"
     except Exception:
+        is_story = False
+        try:
+            with factory() as diagnostic_db:
+                is_story = diagnostic_db.scalar(select(Destination.content_intent).where(Destination.id == claim.destination)) == "story"
+        except Exception:
+            pass
+        if is_story:
+            uncertain, code = True, "publish_outcome_unknown"
+            raw = traceback.format_exc()
+            story_detail = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", raw)
+            story_detail = re.sub(r"https?://[^\s'\"]+", "[REDACTED_URL]", story_detail)[:2048]
         log.error("Publishing service failed for destination %s", claim.destination)
 
     # Re-read after closing the engine session. Never repeat a marked attempt.
@@ -272,8 +562,27 @@ def execute(factory, claim):
             post = _post(db, d)
             if _result(db, g, d, post, now):
                 return
-            status = "retry_wait" if retry and d.attempt_count < MAX_ATTEMPTS else "failed"
-            _finish(db, g, d, post, now, status, code)
+            # A database error after the intent transaction may have rolled
+            # back only the current write, not the already-committed external
+            # operation marker. Re-read durable state and quarantine any
+            # unresolved Facebook Story operation instead of attempting the
+            # ordinary retry path.
+            if (d.platform == "facebook" and d.content_intent == "story"
+                    and d.story_external_state in UNRESOLVED_STORY_INTENTS):
+                uncertain = True
+                code = "publish_outcome_unknown"
+            if uncertain:
+                if story_container_id:
+                    d.story_container_id = story_container_id
+                preserve_uncertain_outcome(d, code, story_detail)
+                _finish(db, g, d, post, now, REVIEW, code)
+            else:
+                if story_container_id:
+                    d.story_container_id = story_container_id
+                status = "retry_wait" if retry and d.attempt_count < MAX_ATTEMPTS else "failed"
+                if d.content_intent == "story":
+                    d.story_status = "failed"
+                _finish(db, g, d, post, now, status, code)
     except LostLease:
         return
 
@@ -382,6 +691,8 @@ def run_batch(factory, worker, limit=10, stop=None):
     if not 1 <= limit <= 100:
         raise ValueError("Invalid batch size")
     count = 0
+    with factory.begin() as db:
+        expire_stories(db)
     for _ in range(limit):
         if stop and stop.is_set():
             break
