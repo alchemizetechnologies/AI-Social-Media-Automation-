@@ -28,6 +28,7 @@ import facebook_story_publishing
 import instagram_story_publishing
 import instagram_publishing
 from story_validation import validate_story_asset, validate_story_facebook_target, validate_story_instagram_target
+from media_storage import get_media_storage_dir
 from story_lifecycle import expire_stories, preserve_uncertain_outcome, record_confirmed_publication, STORY_EXPIRY
 from database import SessionLocal
 from models import (
@@ -176,9 +177,11 @@ def claim_specific(factory, worker, destination_id):
             return None
         g, d = row
         if d.platform == "facebook":
-            if (os.getenv("FACEBOOK_STORY_EXPERIMENTAL_ENABLED", "0").casefold()
-                    not in {"1", "true", "yes"} or d.media_type != "image"
-                    or d.story_media_kind != "image"):
+            story_enabled = os.getenv("FACEBOOK_STORY_EXPERIMENTAL_ENABLED", "0").casefold() in {"1", "true", "yes"}
+            video_enabled = os.getenv("FACEBOOK_VIDEO_STORY_ENABLED", "0").casefold() in {"1", "true", "yes"}
+            image_target = d.media_type == "image" and d.story_media_kind == "image"
+            video_target = d.media_type == "video" and d.story_media_kind == "video"
+            if (not story_enabled or not (image_target or (video_target and video_enabled))):
                 return None
             credential = db.scalar(select(FacebookPageCredential).where(
                 FacebookPageCredential.internal_user_id == g.owner_user_id,
@@ -361,8 +364,46 @@ def _submit_story(db, group, destination, post, now, claim):
         validate_story_facebook_target(credential)
         token = engines.get_facebook_page_access_token(db, destination.owner_user_id, destination.facebook_page_id)
         if not token: raise HTTPException(409, "Facebook Story publishing is unavailable.")
+        if destination.media_type == "video" and destination.story_media_kind == "video":
+            if os.getenv("FACEBOOK_VIDEO_STORY_ENABLED", "0") != "1":
+                raise HTTPException(409, "Facebook Video Story publishing is disabled.")
+            _persist_facebook_story_intent(db, claim)
+            response_observations = []
+            path = get_media_storage_dir() / Path(asset.storage_key).name
+            try:
+                result = facebook_story_publishing.publish_video_story(
+                    token, destination.facebook_page_id, path.read_bytes(),
+                    engines.get_facebook_graph_api_version(),
+                    on_response_metadata=response_observations.append)
+                verified = facebook_story_publishing.verify_video_story(
+                    token, destination.facebook_page_id, result["video_id"],
+                    result["provider_post_id"], engines.get_facebook_graph_api_version())
+                if verified is None:
+                    raise facebook_story_publishing.FacebookStoryUncertainOutcome(
+                        "Facebook Video Story publication could not be verified.")
+                _, current, stamp = _lock(db, claim)
+                current.story_container_id = result["video_id"]
+                current.story_provider_post_id = result["provider_post_id"]
+                current.story_ack_metadata = _facebook_ack_metadata(response_observations)
+                current.story_ack_metadata["verification"] = verified
+                current.story_acknowledged_at = stamp
+                current.story_external_state = "confirmed"
+                current.story_status = "published"
+                current.story_last_checked_at = stamp
+                current.story_published_at = stamp
+                current.story_expires_at = stamp + STORY_EXPIRY
+                current.status = "published"
+                current.lease_owner = current.lease_expires_at = None
+                current.completed_at = stamp
+                current.error_code = current.story_error_code = current.story_error_detail = None
+                db.commit()
+                post = _post(db, current); post.status = post.facebook_status = "published"
+                group.completed_at = stamp; group.updated_at = stamp; db.commit()
+                return
+            except Exception as exc:
+                setattr(exc, "response_metadata", tuple(response_observations)); raise
         if destination.media_type != "image" or destination.story_media_kind != "image":
-            raise HTTPException(422, "Only Facebook Image Stories are supported by the experimental path.")
+            raise HTTPException(422, "Unsupported Facebook Story media type.")
         _persist_facebook_story_intent(db, claim)
         # The intent commit is deliberately complete before any provider call.
         def persist_photo(photo_id):

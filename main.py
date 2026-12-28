@@ -5,11 +5,12 @@ import os
 import re
 import stat
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
+from fastapi.middleware.cors import CORSMiddleware
 
 from fastapi import (
     FastAPI,
@@ -38,6 +39,8 @@ from authentication import AuthenticatedUser, get_current_user
 from database import SessionLocal
 import instagram_video as ig_video
 import publishing
+from calendar_routes import router as calendar_router
+from ai_routes import router as ai_router
 import instagram_auto_sync as auto_sync
 from facebook_credentials import (
     FacebookCredentialError,
@@ -166,13 +169,20 @@ from media_storage import (
 )
 from media_quota import enforce_media_storage_quota, lock_media_owner
 from media_resource_limits import media_inspection_slot
+from story_validation import (
+    validate_story_asset,
+    validate_story_facebook_target,
+    validate_story_instagram_target,
+)
 from rate_limiting import client_limit, user_limit
 from request_security import RequestBodyLimitMiddleware
 from models import (
     BackendSessionRecord,
     FacebookPageCredential,
+    FacebookStoryEligibilityEvidence,
     FacebookReelJob,
     FacebookVideoJob,
+    AIGenerationMedia,
     InstagramAccountCredential,
     InstagramBusinessConnection,
     InstagramBusinessConnectionPermission,
@@ -192,13 +202,48 @@ from schma import (
     PublishingRequest,
     PublishingRetry,
     PublishingSchedule,
+    InstagramStoryEligibilityConfirmation,
 )
+from instagram_story_eligibility import confirm_business_account, is_authorized_operator
 from campaign_routes import router as campaign_router
+from lead_routes import router as lead_router
+from social_monitoring_routes import router as monitoring_router
+from analytics_dashboard_routes import router as analytics_router
 
-app = FastAPI(docs_url=None)
+@asynccontextmanager
+async def _lifespan(_app):
+    worker = None
+    if os.getenv("FACEBOOK_STORY_RECONCILIATION_ENABLED", "0").lower() in {"1", "true", "yes"}:
+        from facebook_story_reconciliation_worker import start
+        worker = start()
+    try: yield
+    finally:
+        if worker: worker[0].set(); worker[1].join(timeout=5)
+
+app = FastAPI(docs_url=None, lifespan=_lifespan)
 app.include_router(campaign_router)
+app.include_router(lead_router)
+app.include_router(monitoring_router)
+app.include_router(analytics_router)
+app.include_router(calendar_router)
+app.include_router(ai_router)
 app.add_middleware(FacebookVideoCapabilityLogRedactionMiddleware)
 app.add_middleware(RequestBodyLimitMiddleware)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Content-Type",
+        "Authorization",
+        "X-CSRF-Token",
+        "Idempotency-Key",
+    ],
+)
 logger = logging.getLogger(__name__)
 
 
@@ -966,6 +1011,8 @@ def start_facebook_page_connection(
         )
         return _facebook_connection_response({"detail": message}, status_code)
     except SQLAlchemyError:
+        import traceback
+        traceback.print_exc()
         db.rollback()
         return _facebook_connection_response(
             {"detail": "Facebook connection could not be started."},
@@ -1024,7 +1071,9 @@ def continue_facebook_page_connection(
             internal_user_id,
             session_id,
         )
-    except SQLAlchemyError:
+    except SQLAlchemyError as exc:
+        import logging
+        logging.getLogger(__name__).exception("publishing storage failure type=%s", type(exc).__name__)
         db.rollback()
         return _facebook_connection_response(
             {"detail": "Facebook connection state could not be verified."},
@@ -1286,6 +1335,35 @@ def diagnose_facebook_page_connection(
             {"detail": exc.message},
             exc.status_code,
         )
+
+    credentials = list(db.scalars(select(FacebookPageCredential).where(
+        FacebookPageCredential.internal_user_id == internal_user_id,
+        FacebookPageCredential.is_active.is_(True),
+    )))
+    credential = credentials[0] if len(credentials) == 1 and diagnostics.total_raw_pages == 1 else None
+    if credential is not None:
+        # Persist only sanitized, provider-returned diagnostics and bind them
+        # to the exact active credential identity/version.
+        evidence = db.scalar(select(FacebookStoryEligibilityEvidence).where(
+            FacebookStoryEligibilityEvidence.page_credential_id == credential.id,
+        ))
+        now = datetime.now(timezone.utc)
+        values = dict(
+            internal_user_id=internal_user_id, page_credential_id=credential.id,
+            page_id=credential.page_id, credential_key_version=credential.encryption_key_version,
+            pages_show_list=diagnostics.pages_show_list,
+            pages_read_engagement=diagnostics.pages_read_engagement,
+            pages_manage_posts=diagnostics.pages_manage_posts,
+            pages_read_user_content=diagnostics.pages_read_user_content,
+            verified_tasks=",".join(diagnostics.verified_tasks),
+            verified_at=now, expires_at=now + __import__("datetime").timedelta(hours=1),
+            provenance="facebook_oauth_diagnostics",
+        )
+        if evidence is None:
+            db.add(FacebookStoryEligibilityEvidence(**values))
+        else:
+            for key, value in values.items(): setattr(evidence, key, value)
+        _commit_or_raise(db, "Facebook Story eligibility evidence could not be saved.")
 
     response_model = FacebookPageConnectionDiagnosticsResponse(
         permissions=FacebookPagePermissionDiagnostics(
@@ -2123,14 +2201,30 @@ def _prepare_post(post: PostCreate, db: Session, current_user: AuthenticatedUser
             status_code=422,
             detail="Facebook posts require a facebook_page_id.",
         )
+    facebook_credential = None
     if post.facebook_page_id is not None:
-        validate_facebook_page_target(
+        facebook_credential = validate_facebook_page_target(
             db,
             internal_user_id,
             post.facebook_page_id,
         )
     if post.instagram_account_id is not None:
         validate_instagram_account_target(db, internal_user_id, post.instagram_account_id)
+
+    if post.content_intent == "story":
+        if media_asset is None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "story_media_asset_required",
+                    "message": "Stories must use a validated managed media asset.",
+                },
+            )
+        validate_story_asset(db, internal_user_id, media_asset.id, post.media_type)
+        if post.facebook_page_id is not None:
+            validate_story_facebook_target(facebook_credential)
+        if post.instagram_account_id is not None:
+            validate_story_instagram_target(db, internal_user_id, post.instagram_account_id)
 
     try:
         if post.media_type == "image":
@@ -2151,6 +2245,7 @@ def _prepare_post(post: PostCreate, db: Session, current_user: AuthenticatedUser
         image_url=media_url if media_url and len(media_url) <= 500 else None,
         media_url=media_url,
         media_type=post.media_type,
+        content_intent=post.content_intent,
         platform=post.platform,
         status="pending",
         user_id=current_user.user_id,
@@ -2195,7 +2290,9 @@ def _publishing_request(db, user):
     except HTTPException:
         db.rollback()
         raise
-    except SQLAlchemyError:
+    except SQLAlchemyError as exc:
+        import logging
+        logging.getLogger(__name__).exception("publishing storage failure type=%s", type(exc).__name__)
         db.rollback()
         raise HTTPException(503, "Publishing storage unavailable. Check history before retrying.") from None
 
@@ -2251,14 +2348,33 @@ def create_publishing_group(
     with _publishing_request(db, current_user):
         return publishing.create(db, current_user, request, idempotency_key, _prepare_post)
 
+@app.post("/operator/instagram/story-eligibility", tags=["operator"])
+def confirm_instagram_story_eligibility(
+    request: InstagramStoryEligibilityConfirmation,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    operator_id = _require_internal_user_id(current_user)
+    if not is_authorized_operator(operator_id):
+        raise HTTPException(403, "An authorized Story eligibility operator is required.")
+    candidates = db.scalars(select(InstagramAccountCredential).where(
+        InstagramAccountCredential.instagram_user_id == request.account_id,
+        InstagramAccountCredential.is_active.is_(True))).all()
+    if len(candidates) != 1:
+        raise HTTPException(404, "Exactly one active connected Instagram account must match the requested account ID.")
+    result = confirm_business_account(db, operator_id, candidates[0].internal_user_id, request.account_id, request.evidence)
+    _commit_or_raise(db, "Instagram Story eligibility confirmation could not be saved.")
+    return result
+
 
 @app.get("/publishing/history")
 def publishing_history(
     page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+    content_intent: Literal["feed", "story"] | None = Query(None),
     db: Session = Depends(get_db), current_user: AuthenticatedUser = Depends(get_current_user),
 ):
     with _publishing_request(db, current_user) as owner:
-        return publishing.history(db, owner, page, page_size)
+        return publishing.history(db, owner, page, page_size, content_intent)
 
 
 @app.get("/publishing/{id}")
@@ -2485,6 +2601,10 @@ def upload_media(
 def list_media_assets(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    origin: Literal["all", "own", "ai"] = Query(
+        "all",
+        description="Media origin filter. 'all' and 'own' return the user's library; 'ai' returns AI-generated assets.",
+    ),
     db: Session = Depends(get_db),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
@@ -2492,6 +2612,14 @@ def list_media_assets(
     query = db.query(MediaAsset).filter(
         MediaAsset.owner_user_id == internal_user_id
     )
+    if origin == "ai":
+        query = query.filter(
+            MediaAsset.id.in_(
+                db.query(AIGenerationMedia.media_asset_id).filter(
+                    AIGenerationMedia.owner_user_id == internal_user_id
+                )
+            )
+        )
     total = query.count()
     assets = (
         query.order_by(MediaAsset.created_at.desc(), MediaAsset.id.desc())
@@ -2499,8 +2627,22 @@ def list_media_assets(
         .limit(page_size)
         .all()
     )
+    ai_asset_ids = set()
+    if assets:
+        ai_asset_ids = {
+            asset_id
+            for (asset_id,) in db.query(AIGenerationMedia.media_asset_id).filter(
+                AIGenerationMedia.owner_user_id == internal_user_id,
+                AIGenerationMedia.media_asset_id.in_([asset.id for asset in assets]),
+            ).all()
+        }
+    items = []
+    for asset in assets:
+        item = _media_asset_response(asset)
+        item["origin"] = "ai" if asset.id in ai_asset_ids else "own"
+        items.append(item)
     return {
-        "items": [_media_asset_response(asset) for asset in assets],
+        "items": items,
         "page": page,
         "page_size": page_size,
         "total": total,

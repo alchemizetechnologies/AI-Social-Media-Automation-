@@ -80,6 +80,11 @@ def _destination(group, item, post, fb_job, ig_job, reel=None):
     if code and code not in {"authorization_required", "invalid_media", "rate_limited",
                              "provider_unavailable", "publish_outcome_unknown"}:
         code = "publishing_failed"
+    story = getattr(item, "content_intent", None) == "story"
+    story_status = getattr(item, "story_status", None)
+    retry_status = "eligible" if _retryable(group, item, post, fb_job, ig_job, reel) else "not_eligible"
+    if story and story_status == "reconciliation_required":
+        retry_status = "reconciliation_required"
     return dict(
         id=item.id, post_id=item.post_id, platform=item.platform, status=item.status,
         facebook_page_id=item.facebook_page_id, instagram_account_id=item.instagram_account_id,
@@ -94,6 +99,20 @@ def _destination(group, item, post, fb_job, ig_job, reel=None):
         claimed_at=_utc(item.claimed_at), submitted_at=_utc(item.submitted_at),
         created_at=_utc(item.created_at), updated_at=_utc(item.updated_at),
         cancelled_at=_utc(item.cancelled_at), completed_at=_utc(item.completed_at),
+        content_intent=getattr(item, "content_intent", "feed"),
+        story_media_kind=getattr(item, "story_media_kind", None),
+        story_container_id=getattr(item, "story_container_id", None),
+        story_remote_id=getattr(item, "story_remote_id", None),
+        story_status=story_status,
+        story_published_at=_utc(getattr(item, "story_published_at", None)),
+        story_expires_at=_utc(getattr(item, "story_expires_at", None)),
+        story_last_checked_at=_utc(getattr(item, "story_last_checked_at", None)),
+        story_error_code=getattr(item, "story_error_code", None),
+        story_error_detail=getattr(item, "story_error_detail", None),
+        retry_status=retry_status,
+        actions={"cancel": item.status in {"pending", "processing"},
+                 "reschedule": item.status == "pending",
+                 "retry": retry_status == "eligible"},
     )
 
 
@@ -110,6 +129,7 @@ def _response(group, destinations):
     return dict(
         id=group.id, status=status, caption=group.caption, media_asset_id=group.media_asset_id,
         media_type=group.media_type, scheduled_at=_utc(group.scheduled_at),
+        content_intent=getattr(group, "content_intent", "feed"),
         created_at=_utc(group.created_at), updated_at=_utc(group.updated_at),
         cancelled_at=_utc(group.cancelled_at), completed_at=_utc(group.completed_at),
         destinations=destinations,
@@ -149,12 +169,18 @@ def detail(db, owner, group_id):
     return found[0]
 
 
-def history(db, owner, page, page_size):
+def history(db, owner, page, page_size, content_intent=None):
     # Paginate groups before joining so a two-platform request stays together.
-    ids = (select(Group.id).where(Group.owner_user_id == owner)
+    base = select(Group.id).where(Group.owner_user_id == owner)
+    if content_intent:
+        base = base.where(Group.content_intent == content_intent)
+    ids = (base
            .order_by(Group.created_at.desc(), Group.id.desc())
            .offset((page - 1) * page_size).limit(page_size))
-    total = db.scalar(select(func.count()).select_from(Group).where(Group.owner_user_id == owner))
+    count_q = select(func.count()).select_from(Group).where(Group.owner_user_id == owner)
+    if content_intent:
+        count_q = count_q.where(Group.content_intent == content_intent)
+    total = db.scalar(count_q)
     return dict(items=_read(db, owner, ids), total=total, page=page, page_size=page_size)
 
 
@@ -169,6 +195,9 @@ def _attach(db, group, posts, now):
         db.add(Destination(
             group_id=group.id, owner_user_id=group.owner_user_id, post_id=post.id,
             platform=post.platform, media_asset_id=post.media_asset_id, media_type=post.media_type,
+            content_intent=post.content_intent,
+            story_media_kind=post.media_type if post.content_intent == "story" else None,
+            story_status="pending" if post.content_intent == "story" else None,
             facebook_page_id=post.facebook_page_id, instagram_account_id=post.instagram_account_id,
             created_at=now, updated_at=now,
         ))
@@ -199,6 +228,7 @@ def create(db, user, request, key, prepare_post, commit=True):
     group = Group(
         owner_user_id=owner, idempotency_key=key, request_hash=fingerprint,
         media_asset_id=str(request.media_asset_id), media_type=request.media_type,
+        content_intent=request.content_intent,
         caption=request.caption, scheduled_at=_schedule(request.scheduled_at, now),
         created_at=now, updated_at=now,
     )
@@ -270,7 +300,7 @@ def edit(db, user, group_id, request: PublishingRequest, prepare_post):
             post = replacement
         else:
             for field in ("caption", "image_url", "media_url", "media_asset_id", "media_type",
-                          "facebook_page_id", "instagram_account_id"):
+                          "facebook_page_id", "instagram_account_id", "content_intent"):
                 setattr(post, field, getattr(replacement, field))
         updated.append(post)
     for removed in old.values():

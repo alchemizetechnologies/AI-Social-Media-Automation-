@@ -1,7 +1,10 @@
 """Experimental Facebook Page Story adapter, disabled by default."""
 import os
 import ipaddress
-from urllib.parse import urlsplit
+import re
+import http.client
+import json
+from urllib.parse import urlsplit, unquote
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 from facebook_publishing import (_graph_request, FacebookGraphAPIError,
                                  validate_facebook_image_url, validate_facebook_video_url)
@@ -40,6 +43,25 @@ def verify_photo_story(access_token, page_id, provider_post_id, photo_id, graph_
             "status": "published", "url": row.get("url"),
             "created_time": row.get("created_time")}
 
+def verify_video_story(access_token, page_id, video_id, provider_post_id, graph_api_version, request=_graph_request):
+    status = request("GET", f"/{video_id}", access_token, graph_api_version,
+                     params={"fields": "id,status"}, operation="story_video_status_verification")
+    state = status.get("status") if isinstance(status, dict) else None
+    if not isinstance(state, dict) or state.get("video_status") != "ready":
+        return None
+    publishing = state.get("publishing_phase")
+    if not isinstance(publishing, dict) or publishing.get("status") != "complete":
+        return None
+    payload = request("GET", _endpoint(page_id, "stories"), access_token, graph_api_version,
+                      params={"fields": "post_id,status,media_id,url,created_time"},
+                      operation="story_read_verification")
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    matches = [r for r in rows if isinstance(r, dict)
+               and r.get("post_id") == provider_post_id
+               and r.get("media_id") == video_id
+               and r.get("status") == "published"] if isinstance(rows, list) else []
+    return matches[0] if len(matches) == 1 else None
+
 def classify_photo_story_response(payload):
     """Classify the experimental edge without conflating post IDs and Story IDs."""
     if not isinstance(payload, dict):
@@ -65,28 +87,58 @@ def _endpoint(page_id, suffix):
     if not page_id or not page_id.isdigit(): raise ValueError("Invalid Facebook Page ID")
     return f"/{page_id}/{suffix}"
 
-def _upload_to_meta(upload_url, media, content_type):
+def _validate_story_upload_url(upload_url):
     parsed=urlsplit(upload_url)
     if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
         raise FacebookGraphAPIError(400, "Meta returned an invalid Story upload URL.")
     host=(parsed.hostname or "").rstrip(".").lower()
     allowed={"graph-video.facebook.com", "graph.facebook.com"}
-    if host not in allowed:
+    if host == "rupload.facebook.com":
+        if parsed.port not in (None, 443) or unquote(parsed.path) != parsed.path:
+            raise FacebookGraphAPIError(400, "Meta returned an untrusted Story upload URL.")
+        if not re.fullmatch(r"/video-upload/v[0-9]{1,3}\.0/[A-Za-z0-9_-]+", parsed.path):
+            raise FacebookGraphAPIError(400, "Meta returned an untrusted Story upload URL.")
+    elif host not in allowed:
         raise FacebookGraphAPIError(400, "Meta returned an untrusted Story upload URL.")
     try:
         if not ipaddress.ip_address(host).is_global:
             raise FacebookGraphAPIError(400, "Meta returned an invalid Story upload URL.")
     except ValueError:
         pass
-    class _NoRedirect(HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            raise FacebookGraphAPIError(502, "Facebook Story upload redirected unexpectedly.")
+    return parsed
+
+def _upload_to_meta(upload_url, media, content_type, access_token):
+    parsed = _validate_story_upload_url(upload_url)
+    conn = http.client.HTTPSConnection(parsed.hostname, port=parsed.port or 443, timeout=60)
     try:
-        opener=build_opener(_NoRedirect)
-        with opener.open(Request(upload_url, data=media, headers={"Content-Type":content_type}, method="POST"), timeout=30) as response:
-            if not 200 <= response.status < 300: raise FacebookGraphAPIError(response.status, "Facebook Story upload failed.")
-    except FacebookGraphAPIError: raise
-    except Exception: raise FacebookStoryUncertainOutcome("Facebook Story video upload outcome is uncertain.") from None
+        conn.request("POST", parsed.path + (("?" + parsed.query) if parsed.query else ""),
+                     body=media, headers={
+                         "Authorization": "OAuth " + access_token,
+                         "Content-Type": "application/octet-stream",
+                         "Content-Length": str(len(media)),
+                         "offset": "0",
+                         "file_size": str(len(media)),
+                     })
+        response = conn.getresponse()
+        if 300 <= response.status < 400:
+            raise FacebookGraphAPIError(502, "Facebook Story upload redirected unexpectedly.")
+        raw = response.read(1_048_577)
+        if len(raw) > 1_048_576:
+            raise FacebookGraphAPIError(502, "Facebook Story upload returned an oversized response.")
+        payload = json.loads(raw.decode("utf-8")) if raw else {}
+        if not 200 <= response.status < 300:
+            error = payload.get("error") if isinstance(payload, dict) else None
+            raise FacebookGraphAPIError(response.status, "Facebook Story upload failed.",
+                                        error.get("type") if isinstance(error, dict) else None,
+                                        error.get("code") if isinstance(error, dict) else None,
+                                        error.get("error_subcode") if isinstance(error, dict) else None)
+        return payload
+    except FacebookGraphAPIError:
+        raise
+    except (OSError, http.client.HTTPException, UnicodeDecodeError, ValueError):
+        raise FacebookStoryUncertainOutcome("Facebook Story video upload outcome is uncertain.") from None
+    finally:
+        conn.close()
 
 def publish_photo_story(access_token, page_id, image_url, caption, graph_api_version, request=_graph_request, on_photo_uploaded=None, on_response_metadata=None, on_stage=None):
     _require_enabled()
@@ -124,14 +176,16 @@ def publish_video_story(access_token, page_id, video, graph_api_version, request
     started=request("POST",_endpoint(page_id,"video_stories"),access_token,graph_api_version,form={"upload_phase":"start"},operation="story_video_start",**({"response_metadata": on_response_metadata} if on_response_metadata else {}))
     video_id,upload_url=started.get("video_id"),started.get("upload_url")
     if not isinstance(video_id,str) or not isinstance(upload_url,str): raise FacebookGraphAPIError(502,"Facebook did not return video Story upload details.")
-    upload(upload_url,video,"video/mp4")
+    upload(upload_url, video, "video/mp4", access_token)
     # No documented, version-stable processing-status contract was found in
     # Meta-owned material. Finish is therefore treated as an uncertain remote
     # operation unless Meta returns a definitive Story identifier.
     finished=request("POST",_endpoint(page_id,"video_stories"),access_token,graph_api_version,form={"upload_phase":"finish","video_id":video_id},operation="story_video_finish",**({"response_metadata": on_response_metadata} if on_response_metadata else {}))
-    story_id=finished.get("id") or finished.get("story_id")
-    if not story_id: raise FacebookStoryUncertainOutcome("Facebook accepted the video Story but did not confirm publication.")
-    return {"story_id":story_id,"video_id":video_id,"status":"published"}
+    provider_post_id = finished.get("post_id")
+    if not provider_post_id:
+        raise FacebookStoryUncertainOutcome("Facebook accepted the video Story but did not return a provider post ID.")
+    return {"story_id": None, "video_id": video_id, "provider_post_id": provider_post_id,
+            "finish_response": {k: finished[k] for k in ("success", "post_id", "message") if k in finished}}
 
 def publish_facebook_story(*_args, **_kwargs):
     _require_enabled(); raise FacebookStoryPublishingUnavailable("Use the explicit photo or video Story workflow.")

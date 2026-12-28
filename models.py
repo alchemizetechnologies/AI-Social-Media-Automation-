@@ -1093,6 +1093,10 @@ class PublishingDestination(Base):
     story_provider_post_id = Column(String(255))
     story_ack_metadata = Column(JSON().with_variant(JSONB(), "postgresql"))
     story_acknowledged_at = Column(DateTime(timezone=True))
+    reconciliation_next_check_at = Column(DateTime(timezone=True))
+    reconciliation_attempt_count = Column(Integer, nullable=False, server_default=text("0"))
+    reconciliation_deadline_at = Column(DateTime(timezone=True))
+    reconciliation_lease_generation = Column(Integer, nullable=False, server_default=text("0"))
 
 
 class InstagramVideoJob(Base):
