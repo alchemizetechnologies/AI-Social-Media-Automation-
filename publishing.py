@@ -227,7 +227,7 @@ def create(db, user, request, key, prepare_post, commit=True):
     now = database_now(db)
     group = Group(
         owner_user_id=owner, idempotency_key=key, request_hash=fingerprint,
-        media_asset_id=str(request.media_asset_id), media_type=request.media_type,
+        media_asset_id=str(request.media_asset_id) if request.media_asset_id else None, media_type=request.media_type,
         content_intent=request.content_intent,
         caption=request.caption, scheduled_at=_schedule(request.scheduled_at, now),
         created_at=now, updated_at=now,
@@ -306,7 +306,7 @@ def edit(db, user, group_id, request: PublishingRequest, prepare_post):
     for removed in old.values():
         db.delete(removed)
     group.caption = request.caption
-    group.media_asset_id = str(request.media_asset_id)
+    group.media_asset_id = str(request.media_asset_id) if request.media_asset_id else None
     group.media_type = request.media_type
     group.updated_at = now
     _attach(db, group, updated, now)

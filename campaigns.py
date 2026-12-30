@@ -4,12 +4,12 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, inspect
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from campaign_schemas import CampaignCreate, CampaignUpdate
-from models import Campaign, CampaignPost, Post, PublishingDestination, PublishingGroup
+from models import Campaign, CampaignPost, CampaignBudget, CampaignBudgetAllocation, CampaignBudgetExpenditure, Post, PublishingDestination, PublishingGroup
 from schma import PublishingRequest
 import publishing
 from publishing import database_now
@@ -68,12 +68,54 @@ def _progress(db: Session, campaign: Campaign) -> dict[str, int | float]:
 
 def serialize(db: Session, campaign: Campaign) -> dict:
     progress = _progress(db, campaign)
-    return {
+    result = {
         "id": str(campaign.id), "name": campaign.name, "description": campaign.description,
         "start_date": campaign.start_date, "end_date": campaign.end_date,
         "status": campaign.status, "created_at": campaign.created_at,
         "updated_at": campaign.updated_at, "deleted_at": campaign.deleted_at, **progress,
     }
+    if inspect(db.get_bind()).has_table("campaign_budgets"):
+        budget = db.scalar(select(CampaignBudget).where(CampaignBudget.campaign_id == campaign.id, CampaignBudget.owner_user_id == campaign.owner_user_id))
+        if budget: result["budget"] = budget_summary(db, campaign.owner_user_id, campaign.id)
+    return result
+
+def budget_summary(db: Session, owner: str, campaign_id: UUID) -> dict:
+    campaign = _get(db, owner, campaign_id)
+    budget = db.scalar(select(CampaignBudget).where(CampaignBudget.campaign_id == campaign.id, CampaignBudget.owner_user_id == owner))
+    if not budget: raise HTTPException(404, "Campaign budget not found.")
+    allocations = db.scalars(select(CampaignBudgetAllocation).where(CampaignBudgetAllocation.budget_id == budget.id, CampaignBudgetAllocation.owner_user_id == owner).order_by(CampaignBudgetAllocation.platform)).all()
+    expenditures = db.scalars(select(CampaignBudgetExpenditure).where(CampaignBudgetExpenditure.budget_id == budget.id, CampaignBudgetExpenditure.owner_user_id == owner).order_by(CampaignBudgetExpenditure.recorded_at.desc())).all()
+    total = float(budget.total_planned_amount); actual = float(budget.actual_expenditure)
+    utilization = round(actual / total * 100, 2) if total else 0.0
+    threshold = "critical" if utilization >= 100 else "warning" if utilization >= 80 else "normal"
+    return {"campaign_id": str(campaign.id), "total_planned_amount": budget.total_planned_amount, "daily_planned_amount": budget.daily_planned_amount, "currency": budget.currency, "start_date": budget.start_date, "end_date": budget.end_date, "actual_expenditure": budget.actual_expenditure, "remaining_budget": max(budget.total_planned_amount - budget.actual_expenditure, 0), "budget_utilization_percent": utilization, "budget_status": "overspent" if actual > total else "on_track", "threshold_alert": threshold, "allocations": [{"platform": a.platform, "planned_amount": a.planned_amount, "actual_expenditure": a.actual_expenditure, "remaining_budget": max(a.planned_amount-a.actual_expenditure, 0)} for a in allocations], "expenditure_history": [{"id": str(e.id), "amount": e.amount, "platform": e.platform, "source": e.source, "recorded_at": e.recorded_at} for e in expenditures]}
+
+def upsert_budget(db: Session, owner: str, campaign_id: UUID, request):
+    campaign = _get(db, owner, campaign_id)
+    if request.start_date < campaign.start_date or request.end_date > campaign.end_date: raise HTTPException(422, "Budget dates must be within the campaign date range.")
+    budget = db.scalar(select(CampaignBudget).where(CampaignBudget.campaign_id == campaign.id, CampaignBudget.owner_user_id == owner).with_for_update())
+    if budget is None: budget = CampaignBudget(campaign_id=campaign.id, owner_user_id=owner); db.add(budget); db.flush()
+    budget.total_planned_amount=request.total_planned_amount; budget.daily_planned_amount=request.daily_planned_amount; budget.currency=request.currency; budget.start_date=request.start_date; budget.end_date=request.end_date; budget.updated_at=datetime.now(timezone.utc)
+    old = db.scalars(select(CampaignBudgetAllocation).where(CampaignBudgetAllocation.budget_id == budget.id)).all(); old_by={a.platform.lower():a for a in old}
+    for item in request.allocations:
+        a=old_by.pop(item.platform.lower(), None)
+        if a is None: a=CampaignBudgetAllocation(budget_id=budget.id, owner_user_id=owner, platform=item.platform.lower(), planned_amount=item.planned_amount); db.add(a)
+        else: a.planned_amount=item.planned_amount
+    for a in old_by.values(): db.delete(a)
+    db.commit(); return budget_summary(db, owner, campaign.id)
+
+def record_expenditure(db: Session, owner: str, campaign_id: UUID, request, idempotency_key: str):
+    campaign = _get(db, owner, campaign_id); budget = db.scalar(select(CampaignBudget).where(CampaignBudget.campaign_id == campaign.id, CampaignBudget.owner_user_id == owner).with_for_update())
+    if budget is None: raise HTTPException(404, "Campaign budget not found.")
+    existing = db.scalar(select(CampaignBudgetExpenditure).where(CampaignBudgetExpenditure.owner_user_id==owner, CampaignBudgetExpenditure.idempotency_key==idempotency_key))
+    if existing: return budget_summary(db, owner, campaign.id)
+    budget.actual_expenditure += request.amount
+    if request.platform:
+        a=db.scalar(select(CampaignBudgetAllocation).where(CampaignBudgetAllocation.budget_id==budget.id, CampaignBudgetAllocation.owner_user_id==owner, CampaignBudgetAllocation.platform==request.platform.lower()).with_for_update())
+        if a is None: raise HTTPException(422, "Platform allocation not found.")
+        a.actual_expenditure += request.amount
+    db.add(CampaignBudgetExpenditure(budget_id=budget.id, owner_user_id=owner, amount=request.amount, platform=request.platform.lower() if request.platform else None, idempotency_key=idempotency_key))
+    db.commit(); return budget_summary(db, owner, campaign.id)
 
 
 def create(db: Session, owner: str, request: CampaignCreate) -> dict:

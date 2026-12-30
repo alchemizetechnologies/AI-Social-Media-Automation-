@@ -5,7 +5,7 @@ import logging
 import os
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -30,7 +30,7 @@ OAUTH_STATE_COOKIE_PATH = "/"
 FACEBOOK_PAGE_CONNECTION_STATE_COOKIE = "__Host-facebook_page_connection_state"
 FACEBOOK_PAGE_CONNECTION_SCOPE = (
     "pages_show_list,pages_read_engagement,pages_manage_posts,"
-    "pages_read_user_content"
+    "pages_read_user_content,read_insights"
 )
 FACEBOOK_PAGE_DIAGNOSTICS_ENABLED_ENV = (
     "FACEBOOK_PAGE_CONNECTION_DIAGNOSTICS_ENABLED"
@@ -55,6 +55,10 @@ class FacebookOAuthError(Exception):
 
 class InvalidBackendSession(Exception):
     pass
+
+class FacebookAccessToken(str):
+    def __new__(cls, value, metadata=None):
+        obj = str.__new__(cls, value); obj.metadata = metadata or {}; return obj
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -97,6 +101,28 @@ class FacebookPageConnectionDiagnostics:
     pages_with_valid_tasks: int
     pages_with_publish_tasks: int
     pages_excluded_by_eligibility: int
+    verified_tasks: tuple[str, ...] = field(default_factory=tuple, compare=False)
+    read_insights: str = "not_returned"
+
+
+def validate_facebook_story_permissions(diagnostics: FacebookPageConnectionDiagnostics) -> None:
+    """Fail closed for Page Story adapters using the verified OAuth result.
+
+    Meta's Page photo/video publishing documentation requires a Page token and
+    Page publishing permissions. A feed-ready credential is not treated as
+    Story-ready unless the same verified permission diagnostics are present.
+    """
+    required = {
+        "pages_show_list": diagnostics.pages_show_list,
+        "pages_read_engagement": diagnostics.pages_read_engagement,
+        "pages_manage_posts": diagnostics.pages_manage_posts,
+    }
+    missing = sorted(name for name, status in required.items() if status != "granted")
+    if missing or diagnostics.pages_with_publish_tasks < 1:
+        raise FacebookOAuthError(
+            "Facebook Page Story publishing permissions could not be verified.",
+            status_code=403,
+        )
 
 
 @dataclass(frozen=True)
@@ -211,6 +237,11 @@ def exchange_facebook_page_connection_code(code: str) -> str:
         code,
         get_facebook_page_connection_settings(),
     )
+
+def exchange_facebook_page_connection_code_with_metadata(code: str) -> dict:
+    if not isinstance(code, str) or not code.strip() or len(code) > 4096:
+        raise FacebookOAuthError("Facebook did not return a valid authorization code.", 400)
+    return _exchange_authorization_code(code, get_facebook_page_connection_settings(), return_metadata=True)
 
 
 def _get_facebook_connection_graph_data(
@@ -368,6 +399,23 @@ def get_facebook_pages_for_connection(
 
     return list(pages_by_id.values())
 
+def get_facebook_user_identity(user_access_token: str) -> str:
+    """Return the provider User ID using the User token, never a Page token."""
+    settings = get_facebook_page_connection_settings()
+    url = f"{META_GRAPH_BASE_URL}/{settings.graph_api_version}/me?{urlencode({'fields':'id'})}"
+    request = Request(url, headers={"Accept":"application/json", "Authorization":"Bearer " + user_access_token}, method="GET")
+    try:
+        with _open_meta_request(request, timeout=OAUTH_TIMEOUT_SECONDS) as response:
+            payload = _read_json_response(response)
+    except HTTPError:
+        raise FacebookOAuthError("Facebook User authorization could not be verified.", 401) from None
+    except (URLError, TimeoutError, OSError):
+        raise FacebookOAuthError("Facebook User authorization is temporarily unavailable.", 503) from None
+    provider_id = payload.get("id") if isinstance(payload, dict) else None
+    if not isinstance(provider_id, str) or not provider_id.strip() or len(provider_id) > 255:
+        raise FacebookOAuthError("Facebook returned an invalid User identity.", 401)
+    return provider_id.strip()
+
 
 def get_facebook_page_connection_diagnostics(
     user_access_token: str,
@@ -386,6 +434,7 @@ def get_facebook_page_connection_diagnostics(
         "pages_read_engagement": "not_returned",
         "pages_manage_posts": "not_returned",
         "pages_read_user_content": "not_returned",
+        "read_insights": "not_returned",
     }
     for permission in permissions:
         name = permission.get("permission")
@@ -419,6 +468,8 @@ def get_facebook_page_connection_diagnostics(
         pages_with_valid_tasks=len(valid_tasks),
         pages_with_publish_tasks=pages_with_publish_tasks,
         pages_excluded_by_eligibility=total_raw_pages - pages_with_publish_tasks,
+        verified_tasks=tuple(sorted({task for tasks in valid_tasks for task in tasks})),
+        read_insights=permission_statuses["read_insights"],
     )
 
 
@@ -512,6 +563,7 @@ def _read_json_response(response) -> dict:
 def _exchange_authorization_code(
     code: str,
     settings: FacebookOAuthSettings,
+    return_metadata: bool = False,
 ) -> str:
     query = urlencode(
         {
@@ -569,7 +621,10 @@ def _exchange_authorization_code(
         raise FacebookOAuthError(
             "Facebook did not return a valid user access token.", 401
         )
-    return access_token
+    metadata = {key: payload[key] for key in ("expires_in", "data_access_expiration_time", "data_access_expires_at") if key in payload}
+    if return_metadata:
+        return {"access_token": access_token, **metadata}
+    return FacebookAccessToken(access_token, metadata)
 
 
 def _get_facebook_profile(

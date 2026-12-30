@@ -369,7 +369,6 @@ class FacebookVideoSubmissionTests(unittest.TestCase):
         opener.open.return_value = FakeResponse({"id": "page-video-id"})
         self._run_submission(authorization, opener)
         self.assertEqual(opener.open.call_count, 1)
-
         with patch.object(submission, "build_opener") as opener_factory:
             with self.assertRaises(
                 submission.FacebookVideoSubmissionAuthorizationError
@@ -538,5 +537,3 @@ class FacebookVideoSubmissionTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "meta_http_uncertain")
         self.assertTrue(raised.exception.uncertain)
         self.assertEqual(opener.open.call_count, 1)
-
-

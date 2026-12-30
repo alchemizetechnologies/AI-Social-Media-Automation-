@@ -7,5 +7,7 @@ sqlalchemy==2.1.9
 uvicorn==0.54.0
 PyJWT[crypto]>=2.10,<3
 python-multipart>=0.0.20,<1
+Pillow>=11.0,<13
 httpx2
 psutil>=7.0,<8
+fal-client>=0.5,<1

@@ -51,8 +51,12 @@ def _resources(db, job, now):
         id=job.post_id, owner_user_id=job.owner_user_id, facebook_page_id=job.facebook_page_id,
         platform="facebook", media_type="reel", media_asset_id=job.media_asset_id,
     ).with_for_update())
-    asset = db.scalar(select(MediaAsset).filter_by(
-        id=job.media_asset_id, owner_user_id=job.owner_user_id, media_type="reel", mime_type="video/mp4"))
+    asset = db.scalar(select(MediaAsset).where(
+        MediaAsset.id == job.media_asset_id,
+        MediaAsset.owner_user_id == job.owner_user_id,
+        MediaAsset.media_type.in_(("video", "reel")),
+        MediaAsset.mime_type == "video/mp4",
+    ))
     group = db.scalar(select(Group).join(Destination, Destination.group_id == Group.id).where(
         Destination.post_id == job.post_id, Destination.owner_user_id == job.owner_user_id,
         Destination.status.in_(("submitted", REVIEW)), Group.owner_user_id == job.owner_user_id,
@@ -141,10 +145,21 @@ def _page_limit(db, page, now):
 
 def _claim(db, worker):
     now = database_now(db)
-    job = db.scalar(select(Job).where(
+    criteria = [
         Job.state.in_(ACTIVE), Job.due_at <= now,
         or_(Job.lease_expires_at.is_(None), Job.lease_expires_at <= now),
-    ).order_by(Job.due_at, Job.post_id).limit(1).with_for_update(skip_locked=True))
+    ]
+    if os.getenv("PUBLISHING_SCHEDULER_CONTROLLED", "0").casefold() in {"1", "true", "yes"}:
+        allowed = {v.strip() for v in os.getenv("PUBLISHING_SCHEDULER_DESTINATIONS", "").split(",") if v.strip()}
+        criteria.append(select(Destination.id).where(
+            Destination.post_id == Job.post_id,
+            Destination.owner_user_id == Job.owner_user_id,
+            Destination.platform == "facebook",
+            Destination.media_type == "reel",
+            Destination.id.in_(allowed) if allowed else False,
+        ).exists())
+    job = db.scalar(select(Job).where(*criteria)
+                    .order_by(Job.due_at, Job.post_id).limit(1).with_for_update(skip_locked=True))
     if not job:
         return None
     job.deadline_at = job.deadline_at or now + WINDOW
@@ -371,7 +386,7 @@ def main():
             if not run_once(SessionLocal, worker):
                 stop.wait(3)
         except SQLAlchemyError:
-            log.error("Reel database operation failed. Outstanding leases will expire.")
+            log.exception("Reel database operation failed. Outstanding leases will expire.")
             stop.wait(5)
 
 

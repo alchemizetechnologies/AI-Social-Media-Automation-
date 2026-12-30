@@ -1,6 +1,7 @@
 """Facebook Page Reels transport. No automatic redirects, retries or URL credentials."""
 import http.client
 import json
+import os
 import re
 from urllib.parse import urlencode, urlsplit
 
@@ -19,15 +20,27 @@ def identifier(value):
 
 def upload_path(url, video_id, version):
     suffix = identifier(video_id)
+    base = os.getenv("FACEBOOK_REEL_TEST_BASE_URL", "").rstrip("/") if os.getenv("FACEBOOK_REEL_TEST_MODE") == "1" else "https://rupload.facebook.com"
     for path in ("/video-upload/" + suffix, f"/video-upload/{version}/{suffix}"):
-        if url == "https://rupload.facebook.com" + path:
+        if url == base + path or (base != "https://rupload.facebook.com" and url == "https://rupload.facebook.com" + path):
             return path
     raise ReelError("invalid_upload_url")
 
 
 def _request(host, path, token, body=None, headers=None):
     # HTTPSConnection exposes 3xx responses directly and does not use proxy settings.
-    conn = http.client.HTTPSConnection(host, timeout=60)
+    override = os.getenv("FACEBOOK_REEL_TEST_BASE_URL", "").strip()
+    if override and os.getenv("FACEBOOK_REEL_TEST_MODE") != "1":
+        raise ReelError("test_transport_disabled")
+    if override:
+        parsed = urlsplit(override)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ReelError("invalid_test_transport")
+        host = parsed.netloc
+        path = (parsed.path.rstrip("/") + path) if parsed.path else path
+        conn = (http.client.HTTPConnection if parsed.scheme == "http" else http.client.HTTPSConnection)(host, timeout=60)
+    else:
+        conn = http.client.HTTPSConnection(host, timeout=60)
     try:
         conn.request("GET" if body is None else "POST", path, body=body,
                      headers={"Authorization": "OAuth " + token, **(headers or {})})

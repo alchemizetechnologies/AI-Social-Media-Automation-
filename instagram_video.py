@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import secrets
 import time
@@ -22,7 +23,7 @@ from facebook_video_delivery import (
 from instagram_business_credentials import get_instagram_publishing_token, instagram_publishing_binding
 from instagram_credentials import InstagramCredentialError
 from media_storage import MAX_REEL_BYTES, MAX_VIDEO_BYTES, MediaStorageConfigurationError, _public_media_base_url
-from models import InstagramVideoJob as Job, MediaAsset, Post
+from models import InstagramVideoJob as Job, MediaAsset, Post, PublishingDestination
 from publishing import is_managed
 
 
@@ -52,9 +53,11 @@ def _asset(db, post):
     if (post.platform != "instagram" or post.media_type not in ("video", "reel")
             or not post.instagram_account_id or not post.media_asset_id):
         raise VideoError("instagram_video_target_required")
-    asset = db.scalar(select(MediaAsset).filter_by(
-        id=post.media_asset_id, owner_user_id=post.owner_user_id,
-        media_type=post.media_type, mime_type="video/mp4",
+    asset = db.scalar(select(MediaAsset).filter(
+        MediaAsset.id == post.media_asset_id,
+        MediaAsset.owner_user_id == post.owner_user_id,
+        MediaAsset.media_type.in_(("video", "reel")),
+        MediaAsset.mime_type == "video/mp4",
     ).execution_options(populate_existing=True))
     limit = MAX_REEL_BYTES if post.media_type == "reel" else MAX_VIDEO_BYTES
     if (asset is None or not 0 < asset.file_size <= limit
@@ -261,9 +264,18 @@ def _check_mp4(asset):
 
 
 def _claim(db):
-    job = db.scalar(select(Job).where(
-        Job.state.in_(("queued", "creating", "processing", "publishing")), Job.due_at <= now(),
-    ).order_by(Job.due_at, Job.post_id).limit(1).with_for_update(skip_locked=True))
+    controlled = os.getenv("PUBLISHING_SCHEDULER_CONTROLLED", "0").casefold() in {"1", "true", "yes"}
+    allowed = {v.strip() for v in os.getenv("PUBLISHING_SCHEDULER_DESTINATIONS", "").split(",") if v.strip()}
+    destination_scope = (PublishingDestination.id.in_(allowed) if allowed else False) if controlled else True
+    criteria = [Job.state.in_(("queued", "creating", "processing", "publishing")), Job.due_at <= now()]
+    if controlled:
+        criteria.append(select(PublishingDestination.id).where(
+            PublishingDestination.post_id == Job.post_id,
+            PublishingDestination.owner_user_id == Job.owner_user_id,
+            destination_scope,
+        ).exists())
+    job = db.scalar(select(Job).where(*criteria)
+                    .order_by(Job.due_at, Job.post_id).limit(1).with_for_update(skip_locked=True))
     if job is None:
         return None
     post = db.get(Post, job.post_id, with_for_update=True)

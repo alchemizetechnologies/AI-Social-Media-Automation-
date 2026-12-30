@@ -69,6 +69,16 @@ class UserIdentity(Base):
         server_default=func.current_timestamp(),
     )
 
+class BusinessProfile(Base):
+    __tablename__ = "business_profiles"
+    __table_args__ = (UniqueConstraint("owner_user_id", name="uq_business_profiles_owner"),)
+    id = Column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    owner_user_id = Column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    onboarding_method = Column(String(16), nullable=False, default="manual")
+    completion_status = Column(String(16), nullable=False, default="incomplete")
+    company_name = Column(String(255), nullable=False); industry = Column(String(255)); description = Column(Text); products_services = Column(Text)
+    website_url = Column(String(2048)); location = Column(String(512)); contact_details = Column(JSON); logo = Column(String(2048)); brand_colors = Column(JSON); target_audience = Column(Text); brand_tone = Column(String(255)); preferred_language = Column(String(32)); social_media_goals = Column(Text)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp()); updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp())
 
 class FacebookPageCredential(Base):
     __tablename__ = "facebook_page_credentials"
@@ -124,6 +134,27 @@ class FacebookPageCredential(Base):
         onupdate=func.current_timestamp(),
         server_default=func.current_timestamp(),
     )
+
+
+class FacebookUserCredential(Base):
+    __tablename__ = "facebook_user_credentials"
+    __table_args__ = (
+        UniqueConstraint("internal_user_id", "provider_user_id", name="uq_fb_user_credential_owner_provider"),
+        CheckConstraint("encryption_key_version > 0", name="ck_fb_user_credential_key_version_positive"),
+        CheckConstraint("status IN ('active','expired','revoked','reconnect_required')", name="ck_fb_user_credential_status"),
+        Index("ix_fb_user_credential_owner_status", "internal_user_id", "status"),
+    )
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    internal_user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    provider_user_id = Column(String(255), nullable=False)
+    encrypted_access_token = Column(LargeBinary, nullable=False)
+    encryption_key_version = Column(SmallInteger, nullable=False, server_default=text("1"))
+    token_expires_at = Column(DateTime(timezone=True), nullable=True)
+    data_access_expires_at = Column(DateTime(timezone=True), nullable=True)
+    status = Column(String(32), nullable=False, server_default=text("'active'"))
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), server_default=func.current_timestamp())
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), server_default=func.current_timestamp())
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class FacebookStoryEligibilityEvidence(Base):
@@ -560,6 +591,7 @@ class MediaAsset(Base):
             "media_type",
             name="uq_media_assets_id_owner_type",
         ),
+        UniqueConstraint("id", "owner_user_id", name="uq_media_assets_id_owner"),
         CheckConstraint(
             "length(storage_key) > 0",
             name="ck_media_assets_storage_key_nonempty",
@@ -681,15 +713,14 @@ class Post(Base):
             name="fk_posts_owner_instagram_account",
         ),
         ForeignKeyConstraint(
-            ["media_asset_id", "owner_user_id", "media_type"],
+            ["media_asset_id", "owner_user_id"],
             [
                 "media_assets.id",
                 "media_assets.owner_user_id",
-                "media_assets.media_type",
             ],
             onupdate="RESTRICT",
             ondelete="RESTRICT",
-            name="fk_posts_owner_media_asset_type",
+            name="fk_posts_owner_media_asset",
         ),
         CheckConstraint(
             "facebook_page_id IS NULL OR owner_user_id IS NOT NULL",
@@ -749,13 +780,14 @@ class PublishingGroup(Base):
                          name="uq_publishing_group_binding"),
         UniqueConstraint("id", "owner_user_id", name="uq_publishing_id_owner"),
         ForeignKeyConstraint(
-            ["media_asset_id", "owner_user_id", "media_type"],
-            ["media_assets.id", "media_assets.owner_user_id", "media_assets.media_type"],
+            ["media_asset_id", "owner_user_id"],
+            ["media_assets.id", "media_assets.owner_user_id"],
             name="fk_publishing_group_asset", ondelete="RESTRICT", onupdate="RESTRICT",
         ),
         CheckConstraint("length(trim(idempotency_key)) > 0 AND length(request_hash) = 64",
                         name="ck_publishing_request"),
         CheckConstraint("content_intent IN ('feed','story')", name="ck_publishing_group_content_intent"),
+        CheckConstraint("media_type <> 'text' OR content_intent = 'feed'", name="ck_publishing_group_text_feed"),
         CheckConstraint("cancelled_at IS NULL OR completed_at IS NULL", name="ck_publishing_group_end"),
         Index("ix_publishing_history", "owner_user_id", "created_at", "id"),
         Index("ix_publishing_group_due", "scheduled_at", "id",
@@ -767,7 +799,7 @@ class PublishingGroup(Base):
     idempotency_key = Column(String(128), nullable=False)
     request_hash = Column(String(64), nullable=False)
     caption = Column(String(2200), nullable=False)
-    media_asset_id = Column(Uuid(as_uuid=False), nullable=False)
+    media_asset_id = Column(Uuid(as_uuid=False), nullable=True)
     media_type = Column(String(16), nullable=False)
     content_intent = Column(String(16), nullable=False, server_default=text("'feed'"))
     scheduled_at = Column(DateTime(timezone=True), nullable=False)
@@ -907,6 +939,18 @@ class LeadStatusHistory(Base):
     id=Column(Uuid(as_uuid=False),primary_key=True,default=lambda:str(uuid4())); lead_id=Column(Uuid(as_uuid=False),ForeignKey("leads.id",ondelete="CASCADE"),nullable=False); owner_user_id=Column(String(36),ForeignKey("users.id",ondelete="RESTRICT"),nullable=False); old_status=Column(String(16)); new_status=Column(String(16),nullable=False); created_at=Column(DateTime(timezone=True),nullable=False,server_default=func.current_timestamp())
 
 
+class MetaLeadWebhookEvent(Base):
+    __tablename__ = "meta_lead_webhook_events"
+    __table_args__ = (UniqueConstraint("page_id", "meta_lead_id", name="uq_meta_lead_events_page_lead"), Index("ix_meta_lead_events_status_lease", "status", "lease_expires_at"), CheckConstraint("status IN ('received','processing','processed','retryable','dead_letter')", name="ck_meta_lead_event_status"))
+    id=Column(Uuid(as_uuid=False), primary_key=True, default=lambda:str(uuid4()))
+    page_id=Column(String(255), nullable=False); meta_lead_id=Column(String(255), nullable=False); event_payload=Column(JSON, nullable=False)
+    status=Column(String(16), nullable=False, server_default=text("'received'")); attempts=Column(Integer, nullable=False, server_default=text("0")); last_error=Column(String(512)); lease_owner=Column(String(128)); lease_expires_at=Column(DateTime(timezone=True)); received_at=Column(DateTime(timezone=True), nullable=False, server_default=func.current_timestamp()); processed_at=Column(DateTime(timezone=True))
+
+class EngagementMetricSnapshot(Base):
+    __tablename__ = "engagement_metric_snapshots"
+    __table_args__ = (UniqueConstraint("owner_user_id","platform","provider_object_id","metric_name","period_start","period_end",name="uq_engagement_metric_snapshot_key"), Index("ix_engagement_metric_snapshots_owner_captured","owner_user_id","captured_at"), CheckConstraint("status IN ('available','unsupported','unavailable','permission_required','expired_credential','stale','failed')",name="ck_engagement_metric_snapshot_status"))
+    id=Column(Uuid(as_uuid=False),primary_key=True,default=lambda:str(uuid4())); owner_user_id=Column(String(36),ForeignKey("users.id",ondelete="RESTRICT"),nullable=False); destination_id=Column(Uuid(as_uuid=False),ForeignKey("publishing_destinations.id",ondelete="CASCADE"),nullable=True); platform=Column(String(16),nullable=False); media_type=Column(String(16),nullable=False); provider_object_id=Column(String(255),nullable=False); metric_name=Column(String(64),nullable=False); value=Column(Numeric(20,4)); status=Column(String(24),nullable=False,server_default=text("'unavailable'")); reason=Column(String(512)); period_start=Column(DateTime(timezone=True)); period_end=Column(DateTime(timezone=True)); captured_at=Column(DateTime(timezone=True),nullable=False,server_default=func.current_timestamp()); next_sync_at=Column(DateTime(timezone=True)); attempts=Column(Integer,nullable=False,server_default=text("0")); last_error=Column(String(512)); lease_owner=Column(String(128)); lease_expires_at=Column(DateTime(timezone=True))
+
 class CampaignPost(Base):
     __tablename__ = "campaign_posts"
     __table_args__ = (
@@ -969,11 +1013,12 @@ class PublishingDestination(Base):
         ),
         CheckConstraint(
             "(platform = 'facebook' AND facebook_page_id IS NOT NULL AND instagram_account_id IS NULL "
-            "AND media_type IN ('image','video','reel')) OR (platform = 'instagram' AND instagram_account_id "
+            "AND media_type IN ('image','video','reel','text')) OR (platform = 'instagram' AND instagram_account_id "
             "IS NOT NULL AND facebook_page_id IS NULL AND media_type IN ('image','video','reel'))",
             name="ck_publishing_target",
         ),
         CheckConstraint("content_intent IN ('feed','story')", name="ck_publishing_content_intent"),
+        CheckConstraint("(media_type = 'text') = (platform = 'facebook' AND content_intent = 'feed' AND media_asset_id IS NULL)", name="ck_publishing_text_scope"),
         CheckConstraint(
             "(content_intent = 'feed' AND story_media_kind IS NULL AND story_container_id IS NULL "
             "AND story_remote_id IS NULL AND story_status IS NULL AND story_published_at IS NULL "
@@ -1038,7 +1083,10 @@ class PublishingDestination(Base):
         ),
         CheckConstraint(
             "(platform <> 'facebook' OR content_intent <> 'story' OR story_external_state <> 'confirmed' "
-            "OR (story_remote_id IS NOT NULL AND story_status = 'published' AND story_published_at IS NOT NULL))",
+            "OR ((story_remote_id IS NOT NULL AND story_status IN ('published','expired') AND story_published_at IS NOT NULL) "
+            "OR (story_remote_id IS NULL AND story_status IN ('published','expired') AND story_published_at IS NOT NULL "
+            "AND story_provider_post_id IS NOT NULL AND story_ack_metadata IS NOT NULL "
+            "AND CAST(story_ack_metadata AS TEXT) LIKE '%\"verification\"%')))",
             name="ck_fb_story_confirmed_id",
         ),
         CheckConstraint(
@@ -1059,7 +1107,7 @@ class PublishingDestination(Base):
     group_id = Column(Uuid(as_uuid=False), nullable=False)
     post_id = Column(Integer, nullable=False)
     owner_user_id = Column(String(36), nullable=False)
-    media_asset_id = Column(Uuid(as_uuid=False), nullable=False)
+    media_asset_id = Column(Uuid(as_uuid=False), nullable=True)
     media_type = Column(String(16), nullable=False)
     content_intent = Column(String(16), nullable=False, server_default=text("'feed'"))
     platform = Column(String(50), nullable=False)
@@ -1114,8 +1162,8 @@ class InstagramVideoJob(Base):
             onupdate="RESTRICT", ondelete="RESTRICT", name="fk_instagram_video_account",
         ),
         ForeignKeyConstraint(
-            ["asset_id", "owner_user_id", "media_type"],
-            ["media_assets.id", "media_assets.owner_user_id", "media_assets.media_type"],
+            ["asset_id", "owner_user_id"],
+            ["media_assets.id", "media_assets.owner_user_id"],
             onupdate="RESTRICT", ondelete="RESTRICT", name="fk_instagram_video_asset",
         ),
         CheckConstraint("platform = 'instagram'", name="ck_instagram_video_platform"),
@@ -1176,8 +1224,8 @@ class FacebookReelJob(Base):
             ["facebook_page_credentials.internal_user_id", "facebook_page_credentials.page_id"],
             name="fk_fb_reel_page", onupdate="RESTRICT", ondelete="RESTRICT"),
         ForeignKeyConstraint(
-            ["media_asset_id", "owner_user_id", "media_type"],
-            ["media_assets.id", "media_assets.owner_user_id", "media_assets.media_type"],
+            ["media_asset_id", "owner_user_id"],
+            ["media_assets.id", "media_assets.owner_user_id"],
             name="fk_fb_reel_asset", onupdate="RESTRICT", ondelete="RESTRICT"),
         UniqueConstraint("remote_reel_id", name="uq_fb_reel_remote"),
         CheckConstraint("(credential_binding IS NULL OR length(credential_binding) = 64) "

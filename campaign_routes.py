@@ -5,9 +5,10 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 
 from authentication import AuthenticatedUser, get_current_user
-from campaign_schemas import CampaignCreate, CampaignUpdate, CampaignPostUpdate
+from campaign_schemas import CampaignCreate, CampaignUpdate, CampaignPostUpdate, CampaignBudgetUpsert, BudgetExpenditure
 from schma import PublishingRequest
 import campaigns
+import campaign_optimization
 from database import SessionLocal
 from models import PublishingDestination
 from rate_limiting import user_limit
@@ -58,6 +59,26 @@ def delete(campaign_id: UUID, db: Session = Depends(get_db), user: Authenticated
 @router.get("/{campaign_id}/summary")
 def summary(campaign_id: UUID, db: Session = Depends(get_db), user: AuthenticatedUser = Depends(get_current_user)):
     return campaigns.summary(db, owner(user), campaign_id)
+
+@router.get("/{campaign_id}/optimization")
+def optimization(campaign_id: UUID, db: Session = Depends(get_db), user: AuthenticatedUser = Depends(get_current_user)):
+    return campaign_optimization.analyze(db, owner(user), campaign_id)
+
+@router.get("/{campaign_id}/optimization/summary")
+def optimization_summary(campaign_id: UUID, db: Session = Depends(get_db), user: AuthenticatedUser = Depends(get_current_user)):
+    return campaign_optimization.analyze(db, owner(user), campaign_id)
+
+@router.put("/{campaign_id}/budget", dependencies=[Depends(user_limit("publishing"))])
+def upsert_budget(campaign_id: UUID, request: CampaignBudgetUpsert, db: Session = Depends(get_db), user: AuthenticatedUser = Depends(get_current_user)):
+    return campaigns.upsert_budget(db, owner(user), campaign_id, request)
+
+@router.get("/{campaign_id}/budget")
+def get_budget(campaign_id: UUID, db: Session = Depends(get_db), user: AuthenticatedUser = Depends(get_current_user)):
+    return campaigns.budget_summary(db, owner(user), campaign_id)
+
+@router.post("/{campaign_id}/budget/expenditure", dependencies=[Depends(user_limit("publishing"))])
+def expenditure(campaign_id: UUID, request: BudgetExpenditure, idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=1, max_length=128), db: Session = Depends(get_db), user: AuthenticatedUser = Depends(get_current_user)):
+    return campaigns.record_expenditure(db, owner(user), campaign_id, request, idempotency_key)
 
 
 @router.post("/{campaign_id}/cancel", dependencies=[Depends(user_limit("publishing"))])

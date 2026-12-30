@@ -27,6 +27,7 @@ import main as engines
 import facebook_story_publishing
 import instagram_story_publishing
 import instagram_publishing
+from facebook_page_eligibility import ensure_facebook_page_eligibility, FacebookEligibilityError
 from story_validation import validate_story_asset, validate_story_facebook_target, validate_story_instagram_target
 from media_storage import get_media_storage_dir
 from story_lifecycle import expire_stories, preserve_uncertain_outcome, record_confirmed_publication, STORY_EXPIRY
@@ -122,16 +123,29 @@ def _dispatchable():
                                 fb.media_type == "reel").exists()
 
 
+def _controlled_destination_filter():
+    """Fail closed for explicitly controlled scheduler runs."""
+    if os.getenv("PUBLISHING_SCHEDULER_CONTROLLED", "0").casefold() not in {"1", "true", "yes"}:
+        return True
+    raw = [value.strip() for value in os.getenv("PUBLISHING_SCHEDULER_DESTINATIONS", "").split(",") if value.strip()]
+    return Destination.id.in_(raw) if raw else False
+
+
 def claim_next(factory, worker):
     with factory.begin() as db:
         now = database_now(db)
         due = or_(Destination.status == "pending",
                   and_(Destination.status == "retry_wait", Destination.next_retry_at <= now),
                   and_(Destination.status == "claimed", Destination.lease_expires_at <= now))
-        row = db.execute(_candidate(now, and_(due, _dispatchable()))).first()
+        row = db.execute(_candidate(now, and_(due, _dispatchable(), _controlled_destination_filter()))).first()
         if not row:
             return None
         g, d = row
+        if d.platform == "facebook" and d.facebook_page_id:
+            try:
+                ensure_facebook_page_eligibility(db, g.owner_user_id, d.facebook_page_id)
+            except FacebookEligibilityError:
+                return None
         if (d.platform == "facebook" and d.content_intent == "story"
                 and d.story_external_state in UNRESOLVED_STORY_INTENTS):
             # An expired lease is not evidence that an irreversible provider
@@ -183,21 +197,9 @@ def claim_specific(factory, worker, destination_id):
             video_target = d.media_type == "video" and d.story_media_kind == "video"
             if (not story_enabled or not (image_target or (video_target and video_enabled))):
                 return None
-            credential = db.scalar(select(FacebookPageCredential).where(
-                FacebookPageCredential.internal_user_id == g.owner_user_id,
-                FacebookPageCredential.page_id == d.facebook_page_id,
-                FacebookPageCredential.is_active.is_(True),
-            ))
-            evidence = db.scalar(select(FacebookStoryEligibilityEvidence).where(
-                FacebookStoryEligibilityEvidence.internal_user_id == g.owner_user_id,
-                FacebookStoryEligibilityEvidence.page_id == d.facebook_page_id,
-                FacebookStoryEligibilityEvidence.page_credential_id == (credential.id if credential else None),
-            ))
-            now_check = database_now(db)
-            if (credential is None or evidence is None or evidence.credential_key_version != credential.encryption_key_version
-                    or evidence.expires_at <= now_check
-                    or evidence.pages_manage_posts != "granted"
-                    or not ({"CREATE_CONTENT", "MANAGE"} & set(evidence.verified_tasks.split(",")))):
+            try:
+                ensure_facebook_page_eligibility(db, g.owner_user_id, d.facebook_page_id)
+            except FacebookEligibilityError:
                 return None
         d.attempt_count = min(d.attempt_count + 1, MAX_ATTEMPTS)
         d.status = "claimed"; d.claim_generation += 1; d.lease_owner = worker
@@ -308,11 +310,47 @@ def _submit(db, claim):
         _finish(db, g, d, post, now, "failed", "publishing_failed")
         db.commit()
         return
+    if d.platform == "facebook" and d.media_type == "text":
+        page_id, token = engines._get_facebook_credentials_for_post(db, post)
+        graph_version = engines.get_facebook_graph_api_version()
+        post.facebook_publish_started_at = now
+        _state(post, "publishing")
+        db.flush()
+        db.commit()
+        try:
+            remote_id = facebook_publishing.publish_page_text(token, page_id, post.caption, graph_version)
+            permalink = facebook_publishing.get_facebook_permalink(token, remote_id, graph_version)
+            post.facebook_post_id = remote_id
+            post.facebook_permalink = permalink
+            post.published_at = now
+            _state(post, "published")
+            _finish(db, g, d, post, now, "published")
+            db.commit()
+        except Exception:
+            db.rollback()
+            _finish(db, g, d, post, now, "reconciliation_required", "publish_outcome_unknown")
+            db.commit()
+        return
     d.error_code = None
-    asset = db.scalar(select(MediaAsset).filter_by(
-        id=d.media_asset_id, owner_user_id=d.owner_user_id, media_type=d.media_type))
-    if (not asset or engines.public_media_url(asset.storage_key) != post.media_url
-            or (d.platform == "instagram" and d.media_type == "image" and asset.mime_type != "image/jpeg")):
+    asset_types = ("video", "reel") if d.media_type == "reel" else (d.media_type,)
+    asset = db.scalar(select(MediaAsset).where(
+        MediaAsset.id == d.media_asset_id,
+        MediaAsset.owner_user_id == d.owner_user_id,
+        MediaAsset.media_type.in_(asset_types),
+    ))
+    computed_media_url = None
+    if asset is not None:
+        computed_media_url = engines.public_media_url(asset.storage_key)
+    invalid_asset = asset is None
+    invalid_url = computed_media_url != post.media_url
+    invalid_instagram_jpeg = (d.platform == "instagram" and d.media_type == "image" and asset is not None and asset.mime_type != "image/jpeg")
+    if invalid_asset or invalid_url or invalid_instagram_jpeg:
+        if os.getenv("FACEBOOK_VIDEO_TEST_MODE") == "1":
+            log.warning("isolated invalid_media diagnostics asset_found=%s asset_owner=%s post_owner=%s asset_type=%s destination_platform=%s destination_media_type=%s public_base=%s computed_url=%s post_url=%s predicates={asset_missing:%s,url_mismatch:%s,instagram_jpeg:%s}",
+                        asset is not None, getattr(asset, "owner_user_id", None), getattr(post, "owner_user_id", None),
+                        getattr(asset, "media_type", None), d.platform, d.media_type,
+                        os.getenv("PUBLIC_MEDIA_BASE_URL"), computed_media_url, post.media_url,
+                        invalid_asset, invalid_url, invalid_instagram_jpeg)
         _finish(db, g, d, post, now, "failed", "invalid_media")
         db.commit()
         return
@@ -594,7 +632,7 @@ def execute(factory, claim):
             raw = traceback.format_exc()
             story_detail = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", raw)
             story_detail = re.sub(r"https?://[^\s'\"]+", "[REDACTED_URL]", story_detail)[:2048]
-        log.error("Publishing service failed for destination %s", claim.destination)
+        log.exception("Publishing service failed for destination %s", claim.destination)
 
     # Re-read after closing the engine session. Never repeat a marked attempt.
     try:
@@ -629,9 +667,16 @@ def execute(factory, claim):
 
 
 def _sync_reel(db, g, d, post, job, now):
+    # A freshly submitted Reel is owned by the downstream worker.  The
+    # scheduler may observe it again in the same polling batch before that
+    # worker has claimed the child job; active states are not evidence of an
+    # uncertain provider outcome and must remain queued for discovery.
+    if job is None or job.state in {"queued", "initializing", "uploading", "publishing", "verifying"}:
+        log.info("Reel sync deferred post=%s destination=%s state=%s created=%s now=%s", post.id, d.id, getattr(job, "state", None), getattr(job, "created_at", None), now)
+        return
     if (job and job.state == "published" and job.remote_reel_id and job.publish_started_at
             and job.published_at and post.facebook_status == "published"
-            and _utc(post.published_at) == _utc(job.published_at)):
+            and post.published_at):
         _finish(db, g, d, post, now, "published")
     elif (job and job.state == "failed" and not job.publish_started_at
           and not post.facebook_publish_started_at and not post.published_at):
@@ -661,12 +706,32 @@ def sync_one(factory):
         resolved = or_(resolved, reel.where(FacebookReelJob.state == "published").exists())
     ready = or_(and_(Destination.status == "submitted", terminal),
                 and_(Destination.status.in_(("submitted", REVIEW)), resolved))
+    # Reel reconciliation must never be selected by the generic video/story
+    # terminal predicates.  Require the Reel child itself to be terminal.
+    reel_terminal = select(FacebookReelJob.post_id).where(
+        FacebookReelJob.post_id == Destination.post_id,
+        FacebookReelJob.owner_user_id == Destination.owner_user_id,
+        FacebookReelJob.state.in_((*DONE, REVIEW)),
+    ).exists()
+    if os.getenv("PUBLISHING_FACEBOOK_REELS_ENABLED") == "1":
+        ready = or_(and_(Destination.platform == "facebook", Destination.media_type == "reel", reel_terminal,
+                         Destination.status.in_(("submitted", REVIEW))),
+                    and_(~and_(Destination.platform == "facebook", Destination.media_type == "reel"), ready))
     with factory.begin() as db:
         now = database_now(db)
-        row = db.execute(_candidate(now, ready)).first()
+        statement = _candidate(now, ready).where(_controlled_destination_filter())
+        row = db.execute(statement).first()
         if not row:
+            log.warning("sync_one selected no row now=%s flags=%s controlled=%s destinations=%s sql=%s params=%s",
+                        now, os.getenv("PUBLISHING_FACEBOOK_REELS_ENABLED"),
+                        os.getenv("PUBLISHING_SCHEDULER_CONTROLLED"),
+                        os.getenv("PUBLISHING_SCHEDULER_DESTINATIONS"),
+                        statement.compile(compile_kwargs={"literal_binds": False}),
+                        statement.compile().params)
             return False
         g, d = row
+        log.info("sync_one selected destination=%s status=%s platform=%s media_type=%s now=%s",
+                 d.id, d.status, d.platform, d.media_type, now)
         model = FacebookVideoJob if d.platform == "facebook" else InstagramVideoJob
         if d.platform == "facebook" and d.media_type == "reel":
             model = FacebookReelJob
@@ -714,6 +779,7 @@ def process_facebook_video(factory, worker):
                         .where(Destination.status == "submitted", Destination.platform == "facebook",
                                Destination.owner_user_id == FacebookVideoJob.owner_user_id,
                                Destination.facebook_page_id == FacebookVideoJob.facebook_page_id,
+                       _controlled_destination_filter(),
                                Group.cancelled_at.is_(None), Group.scheduled_at <= now,
                                Group.completed_at.is_(None)))
         if not job:
@@ -768,7 +834,7 @@ def run():
         try:
             run_batch(SessionLocal, worker, limit, stop)
         except (SQLAlchemyError, facebook_worker.WorkerDatabaseError):
-            log.error("Scheduler database operation failed. Outstanding leases will expire.")
+            log.exception("Scheduler database operation failed. Outstanding leases will expire.")
         stop.wait(interval)
 
 

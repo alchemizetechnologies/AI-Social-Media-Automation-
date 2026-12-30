@@ -1,5 +1,6 @@
 import http.client
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -34,6 +35,17 @@ FACEBOOK_PAGE_FEED_FIELDS = (
     "attachments{media_type,target}"
 )
 VIDEO_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,255}\Z", re.ASCII)
+
+def _video_graph_base() -> str:
+    override = os.getenv("FACEBOOK_VIDEO_TEST_BASE_URL", "").strip()
+    if not override:
+        return GRAPH_API_BASE_URL
+    if os.getenv("FACEBOOK_VIDEO_TEST_MODE") != "1":
+        raise _GraphRequestError("uncertain", "test_transport_disabled")
+    parsed = urlsplit(override)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed.path not in ("", "/"):
+        raise _GraphRequestError("uncertain", "invalid_test_transport")
+    return override.rstrip("/")
 CURSOR_PATTERN = re.compile(r"[^\x00-\x20\x7f]{1,4096}\Z")
 
 VerificationOutcome = Literal[
@@ -162,7 +174,7 @@ def _read_graph_json(
 ) -> dict[str, object]:
     query = urlencode(parameters)
     endpoint = "{}/{}/{}?{}".format(
-        GRAPH_API_BASE_URL,
+        _video_graph_base(),
         graph_api_version,
         path,
         query,

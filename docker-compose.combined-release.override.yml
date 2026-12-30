@@ -1,0 +1,12 @@
+services:
+  backend:
+    image: backend-backend:release-candidate-20261230-lead-capture-auth-combined-v1
+    environment:
+      PUBLISHING_SCHEDULER_ENABLED: "0"
+      FACEBOOK_REEL_WORKER_ENABLED: "0"
+      PUBLISHING_FACEBOOK_VIDEO_ENABLED: "0"
+      FACEBOOK_VIDEO_WORKER_ENABLED: "0"
+      INSTAGRAM_STORY_PUBLISHING_ENABLED: "0"
+      ENGAGEMENT_METRICS_SYNC_ENABLED: "0"
+      WORKER_ENABLED: "0"
+      META_LEAD_PROCESSOR_ENABLED: "0"

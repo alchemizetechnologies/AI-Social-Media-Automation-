@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
+from urllib.parse import urlparse
 from fastapi.middleware.cors import CORSMiddleware
 
 from fastapi import (
@@ -47,6 +48,7 @@ from facebook_credentials import (
     disconnect_facebook_page_credential,
     get_facebook_page_access_token,
     store_facebook_page_credential,
+    store_facebook_user_credential,
 )
 from facebook_connection_state import (
     FACEBOOK_CONNECTION_STATE_TTL_SECONDS,
@@ -61,6 +63,7 @@ from facebook_connection_state import (
     lock_active_facebook_connection_session,
     store_pending_facebook_connection,
 )
+from facebook_oauth import get_facebook_user_identity
 from instagram_connection_state import (
     INSTAGRAM_CONNECTION_STATE_TTL_SECONDS,
     InstagramConnectionStateError,
@@ -126,6 +129,7 @@ from facebook_oauth import (
     create_backend_session,
     decode_backend_session,
     exchange_facebook_page_connection_code,
+    exchange_facebook_page_connection_code_with_metadata,
     get_facebook_page_connection_settings,
     facebook_page_connection_diagnostics_enabled,
     get_facebook_page_connection_diagnostics,
@@ -204,11 +208,13 @@ from schma import (
     PublishingSchedule,
     InstagramStoryEligibilityConfirmation,
 )
+from meta_lead_routes import router as meta_lead_router
 from instagram_story_eligibility import confirm_business_account, is_authorized_operator
 from campaign_routes import router as campaign_router
 from lead_routes import router as lead_router
 from social_monitoring_routes import router as monitoring_router
 from analytics_dashboard_routes import router as analytics_router
+from onboarding_routes import router as onboarding_router
 
 @asynccontextmanager
 async def _lifespan(_app):
@@ -223,8 +229,10 @@ async def _lifespan(_app):
 app = FastAPI(docs_url=None, lifespan=_lifespan)
 app.include_router(campaign_router)
 app.include_router(lead_router)
+app.include_router(meta_lead_router)
 app.include_router(monitoring_router)
 app.include_router(analytics_router)
+app.include_router(onboarding_router)
 app.include_router(calendar_router)
 app.include_router(ai_router)
 app.add_middleware(FacebookVideoCapabilityLogRedactionMiddleware)
@@ -242,9 +250,24 @@ app.add_middleware(
         "Authorization",
         "X-CSRF-Token",
         "Idempotency-Key",
+        "ngrok-skip-browser-warning",
     ],
+    expose_headers=["X-CSRF-Token"],
 )
 logger = logging.getLogger(__name__)
+
+
+def _frontend_oauth_redirect(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    allowed = {item.strip() for item in os.getenv("FRONTEND_OAUTH_ALLOWED_REDIRECT_URLS", "").split(",") if item.strip()}
+    parsed = urlparse(value)
+    if not value or value not in allowed or parsed.fragment or parsed.username or parsed.password:
+        raise HTTPException(status_code=503, detail="Frontend OAuth redirect is not safely configured.")
+    if parsed.scheme not in {"https", "http"} or not parsed.netloc:
+        raise HTTPException(status_code=503, detail="Frontend OAuth redirect is not safely configured.")
+    if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1"}:
+        raise HTTPException(status_code=503, detail="Frontend OAuth redirect is not safely configured.")
+    return value
 
 
 class FacebookPageSelection(BaseModel):
@@ -277,6 +300,7 @@ class FacebookPagePermissionDiagnostics(BaseModel):
     pages_read_engagement: Literal["granted", "declined", "not_returned"]
     pages_manage_posts: Literal["granted", "declined", "not_returned"]
     pages_read_user_content: Literal["granted", "declined", "not_returned"]
+    read_insights: Literal["granted", "declined", "not_returned"] = "not_returned"
 
 
 class FacebookPageConnectionDiagnosticsResponse(BaseModel):
@@ -840,6 +864,7 @@ def facebook_callback(request: Request, db: Session = Depends(get_db)):
             authority=profile.authority,
             subject=profile.subject,
         )
+        success_url = _frontend_oauth_redirect("FRONTEND_OAUTH_SUCCESS_URL")
         session_token, csrf_token, session_id, expires_at = create_backend_session(
             profile,
             internal_user_id,
@@ -856,13 +881,7 @@ def facebook_callback(request: Request, db: Session = Depends(get_db)):
             db,
             "The authenticated session could not be stored.",
         )
-        response = JSONResponse(
-            {
-                "authenticated": True,
-                "user_id": profile.user_id,
-                "user_name": profile.user_name,
-            }
-        )
+        response = RedirectResponse(success_url, status_code=303)
         response.headers["Cache-Control"] = "no-store"
         response.set_cookie(
             BACKEND_SESSION_COOKIE,
@@ -883,15 +902,15 @@ def facebook_callback(request: Request, db: Session = Depends(get_db)):
             samesite="lax",
         )
     except FacebookOAuthError as exc:
-        response = JSONResponse(
-            {"detail": exc.message},
-            status_code=exc.status_code,
-        )
+        try:
+            response = RedirectResponse(_frontend_oauth_redirect("FRONTEND_OAUTH_ERROR_URL"), status_code=303)
+        except HTTPException:
+            response = JSONResponse({"detail": exc.message}, status_code=exc.status_code)
     except (HTTPException, IdentityResolutionError):
-        response = JSONResponse(
-            {"detail": "The authenticated session could not be stored."},
-            status_code=503,
-        )
+        try:
+            response = RedirectResponse(_frontend_oauth_redirect("FRONTEND_OAUTH_ERROR_URL"), status_code=303)
+        except HTTPException:
+            response = JSONResponse({"detail": "The authenticated session could not be stored."}, status_code=503)
 
     response.headers["Cache-Control"] = "no-store"
     response.delete_cookie(
@@ -901,6 +920,18 @@ def facebook_callback(request: Request, db: Session = Depends(get_db)):
         httponly=True,
         samesite="lax",
     )
+    return response
+
+
+@app.get("/auth/csrf")
+def csrf_token(request: Request, current_user: AuthenticatedUser = Depends(get_current_user)):
+    token = request.cookies.get(BACKEND_CSRF_COOKIE, "")
+    if not token or not current_user.session_id:
+        raise HTTPException(status_code=401, detail="An authenticated backend session is required.")
+    response = JSONResponse({"csrf_token": token})
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-CSRF-Token"] = token
     return response
 
 
@@ -1162,6 +1193,7 @@ def facebook_page_connection_callback(
 
     try:
         user_access_token = exchange_facebook_page_connection_code(code)
+        token_metadata = getattr(user_access_token, "metadata", {})
         if not lock_active_facebook_connection_session(
             db,
             internal_user_id,
@@ -1180,7 +1212,17 @@ def facebook_page_connection_callback(
             session_id,
             user_access_token,
         )
-        _commit_or_raise(db, "Facebook Page authorization could not be stored.")
+        if os.getenv("FACEBOOK_INSIGHTS_REAUTH_REQUIRED", "0") != "1":
+            provider_user_id = get_facebook_user_identity(user_access_token)
+            now = datetime.now(timezone.utc)
+            expires_in = token_metadata.get("expires_in")
+            token_expires_at = now + __import__("datetime").timedelta(seconds=expires_in) if isinstance(expires_in, (int, float)) and expires_in > 0 else None
+            data_expiry = token_metadata.get("data_access_expiration_time", token_metadata.get("data_access_expires_at"))
+            data_access_expires_at = datetime.fromtimestamp(data_expiry, timezone.utc) if isinstance(data_expiry, (int, float)) and data_expiry > 0 else None
+            store_facebook_user_credential(db, internal_user_id, provider_user_id, user_access_token, token_expires_at, data_access_expires_at)
+            _commit_or_raise(db, "Facebook Page authorization could not be stored.")
+        # Insights reauthorization keeps the replacement staged in the
+        # encrypted pending-flow record until Page validation completes.
     except FacebookOAuthError as exc:
         db.rollback()
         return _facebook_connection_response(
@@ -1355,6 +1397,7 @@ def diagnose_facebook_page_connection(
             pages_read_engagement=diagnostics.pages_read_engagement,
             pages_manage_posts=diagnostics.pages_manage_posts,
             pages_read_user_content=diagnostics.pages_read_user_content,
+            read_insights=diagnostics.read_insights,
             verified_tasks=",".join(diagnostics.verified_tasks),
             verified_at=now, expires_at=now + __import__("datetime").timedelta(hours=1),
             provenance="facebook_oauth_diagnostics",
@@ -1452,6 +1495,21 @@ def connect_facebook_pages(
         )
 
     try:
+        diagnostics = get_facebook_page_connection_diagnostics(user_access_token) if os.getenv("FACEBOOK_INSIGHTS_REAUTH_REQUIRED", "0") == "1" else None
+    except FacebookOAuthError as exc:
+        return _facebook_connection_response({"detail": exc.message}, exc.status_code, clear_state_cookie=True)
+    required_publish_permissions = (
+        diagnostics.pages_show_list, diagnostics.pages_read_engagement,
+        diagnostics.pages_manage_posts, diagnostics.pages_read_user_content,
+    ) if diagnostics is not None else ()
+    if diagnostics is not None and any(status != "granted" for status in required_publish_permissions):
+        return _facebook_connection_response({"detail": "Facebook Page publishing permissions could not be verified."}, 403, clear_state_cookie=True)
+    if diagnostics is not None and diagnostics.pages_with_publish_tasks < 1:
+        return _facebook_connection_response({"detail": "Facebook Page publishing tasks could not be verified."}, 403, clear_state_cookie=True)
+    if os.getenv("FACEBOOK_INSIGHTS_REAUTH_REQUIRED", "0") == "1" and (diagnostics is None or diagnostics.read_insights != "granted"):
+        return _facebook_connection_response({"detail": "Facebook read_insights permission is required for this reauthorization."}, 403, clear_state_cookie=True)
+
+    try:
         session_active = lock_active_facebook_connection_session(
             db,
             internal_user_id,
@@ -1484,6 +1542,9 @@ def connect_facebook_pages(
                 page.page_access_token,
                 page_name=page.page_name,
             )
+        if os.getenv("FACEBOOK_INSIGHTS_REAUTH_REQUIRED", "0") == "1":
+            provider_user_id = get_facebook_user_identity(user_access_token)
+            store_facebook_user_credential(db, internal_user_id, provider_user_id, user_access_token)
         _commit_or_raise(db, "Facebook Page connections could not be saved.")
     except FacebookCredentialError:
         db.rollback()
@@ -2150,6 +2211,18 @@ def disconnect_instagram_business(
 
 
 def _prepare_post(post: PostCreate, db: Session, current_user: AuthenticatedUser) -> Post:
+    if post.media_type == "text":
+        if post.platform != "facebook" or post.content_intent != "feed" or not post.caption.strip():
+            raise HTTPException(422, "Facebook text-only posts require a non-empty Facebook feed caption.")
+        internal_user_id = _require_internal_user_id(current_user)
+        if post.facebook_page_id is None:
+            raise HTTPException(422, "Facebook posts require a facebook_page_id.")
+        validate_facebook_page_target(db, internal_user_id, post.facebook_page_id)
+        now = datetime.now(timezone.utc)
+        return Post(caption=post.caption, media_type="text", content_intent="feed",
+                    platform="facebook", status="pending", user_id=current_user.user_id,
+                    owner_user_id=internal_user_id, facebook_page_id=post.facebook_page_id,
+                    user_name=current_user.user_name, created_at=now, facebook_status="pending")
     provided_media_url = post.media_url or post.image_url
     if not provided_media_url and post.media_asset_id is None:
         raise HTTPException(status_code=422, detail="A media URL is required.")
@@ -2164,7 +2237,10 @@ def _prepare_post(post: PostCreate, db: Session, current_user: AuthenticatedUser
         )
         if media_asset is None or media_asset.owner_user_id != internal_user_id:
             raise HTTPException(status_code=404, detail="Media asset not found.")
-        if media_asset.media_type != post.media_type:
+        compatible_asset_types = {post.media_type}
+        if post.media_type == "reel":
+            compatible_asset_types.add("video")
+        if media_asset.media_type not in compatible_asset_types:
             raise HTTPException(
                 status_code=422,
                 detail="The media type does not match the selected media asset.",

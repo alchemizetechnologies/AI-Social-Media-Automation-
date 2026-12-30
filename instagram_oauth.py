@@ -21,6 +21,7 @@ INSTAGRAM_CONNECTION_SCOPE = "instagram_basic"
 INSTAGRAM_REQUIRED_PERMISSIONS = (
     "instagram_basic",
     "instagram_content_publish",
+    "instagram_manage_insights",
 )
 INSTAGRAM_CONNECTION_STATE_COOKIE = "__Host-instagram_connection_state"
 OAUTH_TIMEOUT_SECONDS = 10

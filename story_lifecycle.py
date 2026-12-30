@@ -5,6 +5,7 @@ publishing-history state. Story-specific state records remote Story lifecycle
 without turning expiration into republication or deleting source media.
 """
 from datetime import datetime, timedelta, timezone
+import json
 from sqlalchemy import select, text
 from sqlalchemy.exc import NoResultFound
 
@@ -51,6 +52,8 @@ def preserve_uncertain_outcome(destination, code="publish_outcome_unknown", deta
     destination.story_status = "reconciliation_required"
     destination.story_error_code = code
     destination.story_error_detail = (detail or "Remote publication outcome requires reconciliation.")[:2048]
+    destination.reconciliation_next_check_at = datetime.now(timezone.utc)
+    destination.reconciliation_deadline_at = getattr(destination, "reconciliation_deadline_at", None) or datetime.now(timezone.utc) + timedelta(hours=24)
 
 
 def record_confirmed_publication(destination, remote_id: str, published_at: datetime, expires_at: datetime):
@@ -121,4 +124,61 @@ def reconcile_facebook_story(db, destination_id: str, owner_user_id: str, *, now
     if group is not None:
         group.completed_at = now
         group.updated_at = now
+    return destination
+
+def reconcile_facebook_story_evidence(db, destination_id: str, owner_user_id: str,
+                                      verification: dict, *, now=None):
+    """Apply fresh provider read-back evidence for an owner-scoped Story.
+
+    This service path never initiates provider writes and requires exact
+    post/media/status/url evidence before atomically completing the lifecycle.
+    Operator-only database reconciliation remains separately protected above.
+    """
+    now = now or datetime.now(timezone.utc)
+    destination = db.scalars(select(Destination).where(
+        Destination.id == destination_id, Destination.owner_user_id == owner_user_id,
+        Destination.platform == "facebook", Destination.content_intent == "story",
+    ).with_for_update()).one_or_none()
+    if destination is None:
+        raise PermissionError("Facebook Story destination is not owned by the caller.")
+    if destination.status == "published" and destination.story_status == "published":
+        return destination
+    if destination.status != "reconciliation_required":
+        raise ValueError("Destination is not awaiting reconciliation.")
+    if not destination.story_container_id or not destination.story_provider_post_id:
+        try:
+            detail = json.loads(destination.story_error_detail or "{}")
+            observations = detail.get("response_metadata", [])
+            ids = {}
+            for observation in observations:
+                if isinstance(observation, dict) and isinstance(observation.get("identifiers"), dict):
+                    ids.update(observation["identifiers"])
+            destination.story_container_id = destination.story_container_id or ids.get("video_id")
+            destination.story_provider_post_id = destination.story_provider_post_id or ids.get("post_id")
+        except (TypeError, ValueError):
+            pass
+    if not isinstance(verification, dict) or verification.get("status") != "published":
+        return destination
+    if (verification.get("post_id") != destination.story_provider_post_id
+            or verification.get("media_id") != destination.story_container_id
+            or not isinstance(verification.get("url"), str)
+            or not verification.get("url")):
+        return destination
+    destination.story_ack_metadata = dict(destination.story_ack_metadata or {})
+    destination.story_ack_metadata["verification"] = verification
+    destination.story_external_state = "confirmed"
+    destination.story_status = "published"
+    destination.story_published_at = destination.story_acknowledged_at or now
+    destination.story_expires_at = destination.story_published_at + STORY_EXPIRY
+    destination.story_last_checked_at = now
+    destination.status = "published"
+    destination.error_code = destination.story_error_code = destination.story_error_detail = None
+    destination.lease_owner = destination.lease_expires_at = destination.next_retry_at = None
+    destination.completed_at = destination.updated_at = now
+    post = db.scalar(select(Post).where(Post.id == destination.post_id, Post.owner_user_id == owner_user_id).with_for_update())
+    if post is not None:
+        post.status = "published"; post.facebook_status = "published"
+    group = db.scalar(select(PublishingGroup).where(PublishingGroup.id == destination.group_id, PublishingGroup.owner_user_id == owner_user_id).with_for_update())
+    if group is not None:
+        group.completed_at = now; group.updated_at = now
     return destination

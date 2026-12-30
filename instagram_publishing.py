@@ -1,5 +1,6 @@
 import ipaddress
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -69,42 +70,37 @@ class InstagramGraphAPIError(InstagramPublishingError):
         error_type: str | None = None,
         error_code: int | None = None,
         error_subcode: int | None = None,
+        operation: str = "request",
     ):
         self.http_status = http_status
         self.error_type = error_type
         self.error_code = error_code
         self.error_subcode = error_subcode
+        self.operation = operation
         super().__init__(message)
 
 
 def get_instagram_credentials() -> tuple[str, str]:
-    if not ENV_FILE.is_file():
-        raise InstagramConfigurationError("Instagram .env configuration is missing.")
-
-    values = dotenv_values(ENV_FILE, interpolate=False)
-    access_token = values.get("INSTAGRAM_ACCESS_TOKEN")
-    instagram_user_id = values.get("INSTAGRAM_USER_ID")
+    values = dotenv_values(ENV_FILE, interpolate=False) if ENV_FILE.is_file() else {}
+    access_token = os.getenv("INSTAGRAM_ACCESS_TOKEN") or values.get("INSTAGRAM_ACCESS_TOKEN")
+    instagram_user_id = os.getenv("INSTAGRAM_USER_ID") or values.get("INSTAGRAM_USER_ID")
     if not access_token or not access_token.strip():
         raise InstagramConfigurationError(
-            "INSTAGRAM_ACCESS_TOKEN is missing or empty in .env."
+            "INSTAGRAM_ACCESS_TOKEN is missing or empty."
         )
     if not instagram_user_id or not instagram_user_id.strip():
         raise InstagramConfigurationError(
-            "INSTAGRAM_USER_ID is missing or empty in .env."
+            "INSTAGRAM_USER_ID is missing or empty."
         )
     return access_token.strip(), instagram_user_id.strip()
 
 
 def get_instagram_graph_api_version() -> str:
-    if not ENV_FILE.is_file():
-        raise InstagramConfigurationError("Instagram .env configuration is missing.")
-
-    version = dotenv_values(ENV_FILE, interpolate=False).get(
-        "INSTAGRAM_GRAPH_API_VERSION"
-    )
+    values = dotenv_values(ENV_FILE, interpolate=False) if ENV_FILE.is_file() else {}
+    version = os.getenv("INSTAGRAM_GRAPH_API_VERSION") or values.get("INSTAGRAM_GRAPH_API_VERSION")
     if not version or not version.strip():
         raise InstagramConfigurationError(
-            "INSTAGRAM_GRAPH_API_VERSION is missing in .env."
+            "INSTAGRAM_GRAPH_API_VERSION is missing."
         )
     version = version.strip()
     if version not in SUPPORTED_GRAPH_API_VERSIONS:
@@ -115,12 +111,8 @@ def get_instagram_graph_api_version() -> str:
 
 
 def get_instagram_publish_api_key() -> str:
-    if not ENV_FILE.is_file():
-        raise InstagramConfigurationError("Instagram .env configuration is missing.")
-
-    publish_api_key = dotenv_values(ENV_FILE, interpolate=False).get(
-        "INSTAGRAM_PUBLISH_API_KEY"
-    )
+    values = dotenv_values(ENV_FILE, interpolate=False) if ENV_FILE.is_file() else {}
+    publish_api_key = os.getenv("INSTAGRAM_PUBLISH_API_KEY") or values.get("INSTAGRAM_PUBLISH_API_KEY")
     if not publish_api_key or not publish_api_key.strip():
         raise InstagramConfigurationError(
             "Instagram publishing authorization is not configured."
@@ -129,12 +121,8 @@ def get_instagram_publish_api_key() -> str:
 
 
 def get_instagram_reconciliation_api_key() -> str:
-    if not ENV_FILE.is_file():
-        raise InstagramConfigurationError("Instagram .env configuration is missing.")
-
-    api_key = dotenv_values(ENV_FILE, interpolate=False).get(
-        "INSTAGRAM_RECONCILIATION_API_KEY"
-    )
+    values = dotenv_values(ENV_FILE, interpolate=False) if ENV_FILE.is_file() else {}
+    api_key = os.getenv("INSTAGRAM_RECONCILIATION_API_KEY") or values.get("INSTAGRAM_RECONCILIATION_API_KEY")
     if not api_key or not api_key.strip():
         raise InstagramConfigurationError(
             "Operator reconciliation authorization is not configured."
@@ -212,12 +200,14 @@ def _raise_graph_error(
     payload: object,
     http_status: int,
     access_token: str,
+    operation: str = "request",
 ) -> None:
     error = payload.get("error") if isinstance(payload, dict) else None
     if not isinstance(error, dict):
         raise InstagramGraphAPIError(
             http_status,
             "Instagram Graph API returned an unreadable error response.",
+            operation=operation,
         )
 
     message = _redact_message(
@@ -235,6 +225,7 @@ def _raise_graph_error(
         else None,
         error_code=error_code if isinstance(error_code, int) else None,
         error_subcode=error_subcode if isinstance(error_subcode, int) else None,
+        operation=operation,
     )
 
 
@@ -279,7 +270,7 @@ def _graph_request(
                 exc.code,
                 "Instagram Graph API returned an unreadable error response.",
             ) from None
-        _raise_graph_error(payload, exc.code, access_token)
+        _raise_graph_error(payload, exc.code, access_token, operation)
     except (URLError, TimeoutError, OSError):
         raise InstagramTransportError(operation) from None
 
@@ -291,7 +282,7 @@ def _graph_request(
             "Instagram Graph API returned an unreadable response.",
         ) from None
     if isinstance(payload, dict) and "error" in payload:
-        _raise_graph_error(payload, http_status, access_token)
+        _raise_graph_error(payload, http_status, access_token, operation)
     if not isinstance(payload, dict):
         raise InstagramGraphAPIError(
             http_status,

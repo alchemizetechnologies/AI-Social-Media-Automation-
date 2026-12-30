@@ -1,5 +1,6 @@
 import ipaddress
 import json
+import os
 import re
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -54,9 +55,11 @@ class FacebookGraphAPIError(FacebookPublishingError):
 
 
 def _dotenv_values() -> dict[str, str | None]:
-    if not ENV_FILE.is_file():
-        raise FacebookConfigurationError("Facebook .env configuration is missing.")
-    return dotenv_values(ENV_FILE, interpolate=False)
+    values = dict(dotenv_values(ENV_FILE, interpolate=False)) if ENV_FILE.is_file() else {}
+    for key in ("FACEBOOK_PUBLISH_API_KEY", "FACEBOOK_RECONCILIATION_API_KEY", "FACEBOOK_GRAPH_API_VERSION"):
+        if os.getenv(key) is not None:
+            values[key] = os.getenv(key)
+    return values
 
 
 def get_facebook_publish_api_key() -> str:
@@ -81,7 +84,7 @@ def get_facebook_graph_api_version() -> str:
     version = _dotenv_values().get("FACEBOOK_GRAPH_API_VERSION")
     if not version or not version.strip():
         raise FacebookConfigurationError(
-            "FACEBOOK_GRAPH_API_VERSION is missing in .env."
+            "FACEBOOK_GRAPH_API_VERSION is missing."
         )
     version = version.strip()
     if version not in SUPPORTED_GRAPH_API_VERSIONS:
@@ -228,7 +231,19 @@ def _graph_request(
     form: dict[str, str] | None = None,
     operation: str = "request",
     base_url: str = GRAPH_API_BASE_URL,
+    response_metadata=None,
 ) -> dict:
+    def observe(status, payload):
+        if response_metadata is None:
+            return
+        safe = payload if isinstance(payload, dict) else {}
+        identifiers = {k: safe[k] for k in ("id", "story_id", "post_id", "photo_id", "video_id")
+                       if isinstance(safe.get(k), (str, int)) and len(str(safe[k])) <= 255}
+        blocked = re.compile(r"(?i)(token|secret|authorization|cookie|header|signature|url)")
+        fields = tuple(sorted(k for k in safe.keys() if not blocked.search(str(k))))
+        success = safe.get("success") if isinstance(safe.get("success"), bool) else None
+        response_metadata({"http_status": status, "fields": fields,
+                           "identifiers": identifiers, "success": success})
     if graph_api_version not in SUPPORTED_GRAPH_API_VERSIONS:
         raise FacebookConfigurationError(
             "FACEBOOK_GRAPH_API_VERSION is unsupported; configure a supported version."
@@ -258,28 +273,34 @@ def _graph_request(
         try:
             payload = json.loads(exc.read().decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
+            observe(exc.code, {})
             raise FacebookGraphAPIError(
                 exc.code,
                 "Facebook Graph API returned an unreadable error response.",
             ) from None
+        observe(exc.code, payload)
         _raise_graph_error(payload, exc.code, access_token)
     except (URLError, TimeoutError, OSError):
+        observe(None, {})
         raise FacebookTransportError(operation) from None
 
     try:
         payload = json.loads(response_body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
+        observe(http_status, {})
         raise FacebookGraphAPIError(
             http_status,
             "Facebook Graph API returned an unreadable response.",
         ) from None
     if isinstance(payload, dict) and "error" in payload:
+        observe(http_status, payload)
         _raise_graph_error(payload, http_status, access_token)
     if not isinstance(payload, dict):
         raise FacebookGraphAPIError(
             http_status,
             "Facebook Graph API returned an unexpected response.",
         )
+    observe(http_status, payload)
     return payload
 
 
@@ -308,6 +329,22 @@ def publish_page_photo(
         raise FacebookPublishingError(
             "Facebook did not return a Page post ID."
         )
+    return post_id
+
+
+def publish_page_text(
+    access_token: str, page_id: str, message: str, graph_api_version: str,
+) -> str:
+    if not isinstance(message, str) or not message.strip():
+        raise FacebookInputError("Facebook text posts require a non-empty message.")
+    result = _graph_request(
+        "POST", "/{}/feed".format(quote(page_id, safe="")),
+        access_token, graph_api_version,
+        form={"message": message, "published": "true"}, operation="publish",
+    )
+    post_id = result.get("post_id") or result.get("id")
+    if not isinstance(post_id, str) or not post_id:
+        raise FacebookPublishingError("Facebook did not return a Page post ID.")
     return post_id
 
 

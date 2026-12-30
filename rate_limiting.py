@@ -18,6 +18,8 @@ DEFAULT_LIMITS = {
     "media_inspection": (8, 60),
     "oauth": (10, 60),
     "publishing": (12, 60),
+    "monitoring": (60, 60),
+    "analytics": (60, 60),
     "upload_ingress": (8, 60),
 }
 

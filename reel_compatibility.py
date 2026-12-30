@@ -109,7 +109,7 @@ def validate_profile(info, stream):
 def validate_reel_asset(asset, owner):
     if not owner or asset.owner_user_id != owner:
         raise HTTPException(404, "Media asset not found.")
-    if (asset.media_type != "reel" or asset.mime_type != "video/mp4"
+    if (asset.media_type not in {"video", "reel"} or asset.mime_type != "video/mp4"
             or not 0 < asset.file_size <= MAX_REEL_BYTES
             or not re.fullmatch(r"[a-f0-9]{32}\.mp4", asset.storage_key)):
         raise HTTPException(422, "A registered Reel MP4 up to 300 MB is required.")

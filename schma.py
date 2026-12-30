@@ -29,7 +29,8 @@ class PostCreate(BaseModel):
 
     caption: str = Field(max_length=2200)
     platform: Literal["instagram", "facebook"]
-    media_type: Literal["image", "video", "reel"]
+    media_type: Literal["image", "video", "reel", "text"]
+    content_intent: Literal["feed", "story"] = "feed"
     media_url: str | None = None
     image_url: str | None = None
     media_asset_id: UUID | None = None
@@ -45,6 +46,16 @@ class PostCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_media_fields(self):
+        if self.media_type == "text":
+            if self.platform != "facebook" or self.content_intent != "feed":
+                raise ValueError("Facebook text-only posts are feed-only.")
+            if self.media_url or self.image_url or self.media_asset_id is not None:
+                raise ValueError("Facebook text-only posts cannot include media.")
+            if not self.caption.strip():
+                raise ValueError("Facebook text-only posts require a non-empty caption.")
+            if self.facebook_page_id is None:
+                raise ValueError("Facebook posts require a facebook_page_id.")
+            return self
         if not self.media_url and not self.image_url and self.media_asset_id is None:
             raise ValueError(
                 "Provide media_asset_id, media_url, or the legacy image_url field."
@@ -60,6 +71,8 @@ class PostCreate(BaseModel):
                 raise ValueError("Facebook Reels require a registered asset and a publishing group.")
         if self.platform == "facebook" and self.facebook_page_id is None:
             raise ValueError("Facebook posts require a facebook_page_id.")
+        if self.content_intent == "story" and self.media_type not in {"image", "video"}:
+            raise ValueError("Stories support image or video assets only.")
         return self
 
 
@@ -96,24 +109,39 @@ class PublishingRetry(BaseModel):
     model_config = ConfigDict(extra="forbid")
     destination_id: UUID
 
+class InstagramStoryEligibilityConfirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: StrictStr = Field(min_length=1, max_length=255)
+    evidence: StrictStr = Field(min_length=10, max_length=2048)
+
 
 class PublishingRequest(PublishingSchedule):
     scheduled_at: AwareDatetime | None = None
     caption: StrictStr = Field(max_length=2200)
-    media_asset_id: UUID
-    media_type: Literal["image", "video", "reel"]
+    media_asset_id: UUID | None = None
+    media_type: Literal["image", "video", "reel", "text"]
+    content_intent: Literal["feed", "story"] = "feed"
     facebook_page_id: StrictStr | None = Field(default=None, max_length=255)
     instagram_account_id: StrictStr | None = Field(default=None, max_length=64, pattern=r"^[0-9]+$")
 
     @model_validator(mode="after")
     def validate_targets(self):
         _validate_facebook_page_id(self.facebook_page_id)
+        if self.media_type == "text":
+            if self.facebook_page_id is None or self.instagram_account_id is not None or self.content_intent != "feed":
+                raise ValueError("Facebook text-only publishing is Facebook feed-only.")
+            if self.media_asset_id is not None or not self.caption.strip():
+                raise ValueError("Facebook text-only posts require a non-empty caption and no media asset.")
+            return self
         if self.facebook_page_id is None and self.instagram_account_id is None:
             raise ValueError("Select a Facebook Page, an Instagram account, or both.")
+        if self.content_intent == "story" and self.media_type not in {"image", "video"}:
+            raise ValueError("Stories support image or video assets only.")
         return self
 
     def children(self):
-        common = dict(caption=self.caption, media_asset_id=self.media_asset_id, media_type=self.media_type)
+        common = dict(caption=self.caption, media_asset_id=self.media_asset_id,
+                      media_type=self.media_type, content_intent=self.content_intent)
         if self.facebook_page_id is not None:
             yield _PublishingChild(platform="facebook", facebook_page_id=self.facebook_page_id, **common)
         if self.instagram_account_id is not None:
